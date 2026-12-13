@@ -5,7 +5,16 @@ if(process.isMainFrame&&location.protocol==='file:'&&location.pathname.endsWith(
  const startup=ipcRenderer.sendSync('rk-start');
  if(startup){
   contextBridge.exposeInMainWorld('rustedGraphics',{
-   ...startup,save:value=>ipcRenderer.invoke('rk-options',value)
+   ...startup,...(startup.stream?{
+    bridgeMod:()=>ipcRenderer.invoke('rk-bridge-mod'),
+    archive:i=>ipcRenderer.invoke('rk-archive',i),
+    catalog:()=>ipcRenderer.invoke('rk-catalog'),
+    onImage:fn=>{ipcRenderer.on('rk-image',async(_,id,url)=>{
+     let data=null;
+     try{data=await fn(url)}catch(e){console.warn('PNG read failed',e)}
+     ipcRenderer.send('rk-image-result',id,data);
+    })}
+   }:{}),save:value=>ipcRenderer.invoke('rk-options',value)
   });
   if(startup.running.renderer==='native')contextBridge.exposeInMainWorld('kd11Output',{
    mode:startup.running.profile,

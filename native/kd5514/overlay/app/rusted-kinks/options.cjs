@@ -2,7 +2,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path');
 const choices={
- renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4],
+ renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16],
  portraits:[true,false],turns:[true,false]
 };
 const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true};
@@ -41,8 +41,8 @@ function page(html,options){
  const base=html.replace(/<script src="\.\/(?:KD(?:Play|Regions)5514|kd5514-turns)\.js"[^>]*><\/script>/g,'');
  const tag=(name,attrs='')=>'<script src="./rusted-kinks/'+name+'.js"'+attrs+'></script>';
  return base.replace(pixi,native?tag('scene'):pixi).replace(filters,native?'':filters)
-   .replace(main,(native?'':tag('KDRegions5514'))+main+
-    (native?tag('power'):tag('KDPlay5514',' data-mode="'+profile+'"'))+
-    (turns?tag('kd5514-turns'):'')+tag('settings'));
+   .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+
+    tag('power',' data-mode="'+profile+'"')+(native?'':tag('KDPlay5514'))+
+    tag('models')+(turns?tag('kd5514-turns'):'')+tag('settings'));
 }
 module.exports={choices,defaults,validate,preferences,page};

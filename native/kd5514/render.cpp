@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <delayimp.h>
 #include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <node_api.h>
@@ -29,6 +30,10 @@ extern "C" const PfnDliHook __pfnDliNotifyHook2=host;
 static void check(HRESULT hr){if(FAILED(hr))throw runtime_error("DX11 HRESULT "+to_string(unsigned(hr)));}
 #define require(ok) do{if(!(ok))throw runtime_error("Invalid KD11 command at line "+to_string(__LINE__));}while(false)
 static constexpr unsigned limit=16384;
+static string adapterName(IDXGIAdapter* gpu){
+ DXGI_ADAPTER_DESC a={};check(gpu->GetDesc(&a));
+ char utf[512]={};WideCharToMultiByte(CP_UTF8,0,a.Description,-1,utf,512,nullptr,nullptr);return utf;
+}
 static constexpr char shader[]=R"(
 struct I {float4 a:TEXCOORD0; float4 b:TEXCOORD1; float4 uv:TEXCOORD2;
  float4 tint:TEXCOORD3; float4 clipbox:TEXCOORD4; float4 effect:TEXCOORD5; float4 adjust:TEXCOORD6;};
@@ -38,13 +43,20 @@ V vs(I i,uint n:SV_VertexID){
  V v; float2 p=n==0?i.a.xy:n==1?i.a.zw:n==2?i.b.xy:i.b.zw;
  v.p=float4(p.x*2-1,1-p.y*2,0,1); v.pos=p;
  float2 uv=float2(n&1,n>>1);
- if(i.effect.w>0)uv=float2(1-uv.y,uv.x);
+ if(i.effect.w>0&&i.effect.w<4096)uv=float2(1-uv.y,uv.x);
  v.region=i.uv; v.uv=lerp(i.uv.xy,i.uv.zw,uv); v.tint=i.tint;v.clipbox=i.clipbox;v.effect=i.effect;v.adjust=i.adjust;
+ // Interpolate the original sheet UV first. Interpolating cropped UVs
+ // instead can change which texel wins a nearest-neighbor tie.
+ if(i.effect.w>=4096){
+  uint offset=(uint)i.effect.w-4;
+  v.region.xy=float2(offset&4095,offset>>12)-2048;
+ }
  return v;
 }
 Texture2D source[16]:register(t0), lights:register(t16), fog:register(t17);
 SamplerState samp:register(s0), nearest:register(s1);
 float4 tex(float2 uv,uint id){
+ if(id==32)return 1;
  switch(id){case 0:return source[0].SampleLevel(samp,uv,0);case 16:return source[0].SampleLevel(nearest,uv,0);
 case 1:return source[1].SampleLevel(samp,uv,0);case 17:return source[1].SampleLevel(nearest,uv,0);
 case 2:return source[2].SampleLevel(samp,uv,0);case 18:return source[2].SampleLevel(nearest,uv,0);
@@ -67,9 +79,18 @@ case 15:return source[15].SampleLevel(samp,uv,0);case 31:return source[15].Sampl
 Texture2D maskTex[4]:register(t18);
 struct Mask {float4 u;float4 v;float4 rect;float4 disp;};
 cbuffer Layers:register(b0){Mask maps[4];}
+float4 sampleSprite(V v,float2 st){
+ uint mode=(uint)round(v.effect.x);
+ // Quantize point samples before adding a potentially much larger offset.
+ // Otherwise rounding can nudge UVs just below an integer into its neighbor.
+ if(v.effect.w>=4096)st=(clamp(floor(st*2048),0,2047)+.5+v.region.xy)/1024;
+ float4 c=tex(st,mode>>1);
+ if(mode&1)c.rgb*=c.a;
+ return c;
+}
+float4 spritePS(V v):SV_TARGET {return sampleSprite(v,v.uv)*v.tint;}
 float4 shade(V v,float2 pixel){
  clip(float4(v.pos-v.clipbox.xy,v.clipbox.zw-v.pos));
- uint mode=(uint)round(v.effect.x);
  float2 st=v.effect.w<0?(pixel-v.region.xy)*v.region.zw:v.uv;
  float visibility=1;
  [unroll] for(int j=0;j<4;j++){
@@ -78,16 +99,17 @@ float4 shade(V v,float2 pixel){
    float2 uv=float2(dot(m.u.xyz,float3(v.pos,1)),dot(m.v.xyz,float3(v.pos,1)));
    if(all(uv>=m.rect.xy)&&all(uv<=m.rect.zw)){
     float4 z=maskTex[j].SampleLevel(samp,uv,0);
-    if(m.u.w<1.5)visibility*=saturate(1-z.a+z.a*z.r);
+    // Rendered masks are already premultiplied. Canvas uploads are straight.
+    float2 premult=m.v.w>0?z.xy:z.xy*z.a;
+    if(m.u.w<1.5)visibility*=saturate(1-z.a+premult.x);
     else if(m.u.w<2.5){
-     float2 delta=(z.xy-.5)*z.a;
+     float2 delta=premult-.5*z.a;
      st+=float2(dot(m.disp.xy,delta),dot(m.disp.zw,delta));
     }
    }
   }
  }
- float4 c=tex(st,mode>>1);
- if(mode&1)c.rgb*=c.a;
+ float4 c=sampleSprite(v,st);
  if(v.effect.y>0){
   float4 l=lights.Sample(samp,v.uv);
   if(l.a>0)c.rgb*=l.rgb;
@@ -104,10 +126,60 @@ float4 shade(V v,float2 pixel){
  return c*v.tint*visibility;
 }
 float4 ps(V v):SV_TARGET {return shade(v,v.p.xy);}
-// Only flat portrait batches use sample-frequency shading. Text and the map stay pixel-frequency.
-float4 portraitPS(V v,uint index:SV_SampleIndex):SV_TARGET {
- float2 pixel=floor(v.p.xy)+0.5+GetRenderTargetSamplePosition(index);
+// Use a fixed sample position for each pass. This keeps overlapping
+// translucent portrait layers identical when a quad is split into tiles.
+cbuffer AAIndex:register(b1){uint indexAA;}
+float4 portraitPS(V v):SV_TARGET {
+ float2 pixel=floor(v.p.xy)+0.5+GetRenderTargetSamplePosition(indexAA);
  return shade(v,pixel);
+}
+// Resolve only the pixels being presented, without disturbing the retained
+// multisample target. The source and destination are linear RGBA8 UNORM.
+Texture2DMS<float4> retainedSamples:register(t22);
+Texture2D<float4> resolvedBytes:register(t23);
+float4 screenVS(uint n:SV_VertexID):SV_POSITION {
+ return float4(n==1?3:-1,n==2?-3:1,0,1);
+}
+// Have the actual adapter resolve every possible 8-bit sample sum once.
+// The result is a 2-16 KiB lookup texture. No readback, driver assumptions
+// or half-way rounding differences between full frames and small updates.
+float4 calibrationPS(float4 p:SV_POSITION,uint i:SV_SampleIndex):SV_TARGET {
+ uint value=((uint)p.x+i)/GetRenderTargetSampleCount();
+ return float4(value,value,value,value)/255;
+}
+float4 resolved(uint4 sum){
+ return float4(resolvedBytes.Load(int3(sum.r,0,0)).r,resolvedBytes.Load(int3(sum.g,0,0)).g,
+               resolvedBytes.Load(int3(sum.b,0,0)).b,resolvedBytes.Load(int3(sum.a,0,0)).a);
+}
+float4 resolve2(float4 p:SV_POSITION):SV_TARGET {
+ int2 q=int2(p.xy);
+ float4 a=retainedSamples.Load(q,0),b=retainedSamples.Load(q,1);
+ [branch] if(all(a==b))return a;
+ return resolved((uint4)(round(a*255)+round(b*255)));
+}
+float4 resolve4(float4 p:SV_POSITION):SV_TARGET {
+ int2 q=int2(p.xy);
+ float4 a=retainedSamples.Load(q,0),b=retainedSamples.Load(q,1);
+ float4 c=retainedSamples.Load(q,2),d=retainedSamples.Load(q,3);
+ [branch] if(all(a==b)&&all(a==c)&&all(a==d))return a;
+ return resolved((uint4)(round(a*255)+round(b*255)+round(c*255)+round(d*255)));
+}
+float4 resolveWide(float4 p:SV_POSITION):SV_TARGET {
+ uint w,h,n;retainedSamples.GetDimensions(w,h,n);
+ uint4 sum=0;
+ for(uint i=0;i<n;i++)sum+=(uint4)round(retainedSamples.Load(int2(p.xy),i)*255);
+ return resolved(sum);
+}
+// One output pixel covers four high-resolution pixels, each with four
+// independent coverage samples. Full and dirty frames use the same filter.
+float4 resolveGrid(float4 p:SV_POSITION):SV_TARGET {
+ int2 origin=int2(p.xy)*2;
+ float4 sum=0;
+ [unroll] for(int j=0;j<4;j++){
+  int2 q=origin+int2(j&1,j>>1);
+  [unroll] for(int i=0;i<4;i++)sum+=retainedSamples.Load(q,i);
+ }
+ return sum/16;
 }
 )";
 #include "coverage.h"
@@ -117,6 +189,7 @@ struct Texture {
  ComPtr<ID3D11RenderTargetView> target;
  ComPtr<ID3D11ShaderResourceView> srv;
  unsigned w=0,h=0;
+ bool page=false,white=false;
 };
 struct Instance {float v[28];};
 struct Key {unsigned id,blend,sampler,light,fog;bool fine=false;};
@@ -130,17 +203,26 @@ struct Engine {
  HWND hwnd=nullptr;
  ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> ctx; ComPtr<IDXGISwapChain> swap;
  ComPtr<ID3D11Texture2D> back;
+ ComPtr<IDXGISwapChain1> chain;
+ ComPtr<ID3D11RenderTargetView> display;
+ ComPtr<ID3D11ShaderResourceView> retainedView,rounding;
+ ComPtr<ID3D11VertexShader> screenVS;
+ ComPtr<ID3D11PixelShader> resolvePS;
+ atomic<unsigned> partialPresents{0},partialFallbacks{0};
+ atomic<unsigned long long> presentPixels{0};
  ComPtr<ID3D11DeviceContext1> ctx1;
- ComPtr<ID3D11Buffer> layers;
+ ComPtr<ID3D11Buffer> layers,indices[16];
  float mappings[64]={};unsigned masks[4]={},maskCount=0;bool resetMasks=false;
  ComPtr<ID3D11Buffer> vb; ComPtr<ID3D11InputLayout> layout;
- ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps,portraitPS;
- unsigned requested=1,sampleCount=1;bool samplePortrait=false,fineActive=false;
+ ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps,portraitPS,spritePS;
+ ID3D11PixelShader* boundPS=nullptr;
+ unsigned requested=1,sampleCount=1,grid=1;bool samplePortrait=false,plain=true;
  atomic<unsigned> resolves{0},portraitBatches{0};
  ComPtr<ID3D11SamplerState> samples[2]; ComPtr<ID3D11BlendState> blends[4];
  ComPtr<ID3D11RasterizerState> raster;
  unordered_map<unsigned,Texture> textures;
  unsigned bound[16]={},count=0;
+ unsigned cursor=0,activeBlend=~0u;
  vector<Instance> batch; Key key={}; unsigned current=0; float w=2000,h=1000;
  mutex lock; condition_variable ready; deque<vector<float>> queue; thread worker;
  atomic<bool> stop{false},capture{false};
@@ -150,8 +232,8 @@ struct Engine {
  atomic<bool> refresh{true};
  atomic<unsigned> unchanged{0};
  #include "portrait.inl"
- void init(HWND parent,unsigned width,unsigned height,unsigned aa,bool portrait){
-  require(aa==1||aa==2||aa==4);requested=aa;
+ void init(HWND parent,unsigned width,unsigned height,unsigned aa,bool portrait ){
+  require(aa==1||aa==2||aa==4||aa==8||aa==16);requested=aa;
   require(IsWindow(parent)&&width>0&&height>0&&width<=8192&&height<=8192);
   WNDCLASSW wc={};wc.lpfnWndProc=pane;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"KD11View";
   RegisterClassW(&wc);
@@ -159,29 +241,40 @@ struct Engine {
   require(hwnd!=nullptr);
   DXGI_SWAP_CHAIN_DESC desc={};desc.BufferDesc.Width=width;desc.BufferDesc.Height=height;
   desc.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  desc.BufferCount=2;desc.OutputWindow=hwnd;desc.Windowed=TRUE;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  desc.BufferCount=2;desc.OutputWindow=hwnd;desc.Windowed=TRUE;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
   D3D_FEATURE_LEVEL fl=D3D_FEATURE_LEVEL_11_0;
   check(D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&fl,1,D3D11_SDK_VERSION,&desc,&swap,&d,nullptr,&ctx));
-  ComPtr<IDXGIDevice> dx;check(d.As(&dx));ComPtr<IDXGIAdapter> gpu;check(dx->GetAdapter(&gpu));DXGI_ADAPTER_DESC a={};check(gpu->GetDesc(&a));
-  char utf[512]={};WideCharToMultiByte(CP_UTF8,0,a.Description,-1,utf,512,nullptr,nullptr);adapter=utf;
+  ComPtr<IDXGIDevice> dx;check(d.As(&dx));ComPtr<IDXGIAdapter> gpu;check(dx->GetAdapter(&gpu));adapter=adapterName(gpu.Get());
   Texture& view=textures[0];view.w=width;view.h=height;check(swap->GetBuffer(0,IID_PPV_ARGS(&back)));
+  swap.As(&chain);
   D3D11_TEXTURE2D_DESC retained={};back->GetDesc(&retained);retained.MiscFlags=0;retained.BindFlags=D3D11_BIND_RENDER_TARGET;
   // The flip chain stays single-sampled. Retain *all* samples across partial redraws.
   // Never resolve an unchanged frame. Fall back when unsupported or under memory pressure.
   UINT support=0;
   const UINT needed=D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET|D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
   if(aa>1&&SUCCEEDED(d->CheckFormatSupport(retained.Format,&support))&&(support&needed)==needed){
-   for(unsigned n=aa;n>1;n/=2){
+   for(unsigned mode:{16u,0u,8u,4u,2u}){
+    if(mode>aa||(!mode&&aa!=16))continue;
+    const unsigned n=mode?mode:4,scale=mode?1:2;
+    if(!mode&&(width>4096||height>4096||!(support&D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD)))continue;
+    retained.Width=width*scale;retained.Height=height*scale;
     UINT levels=0;
     if(FAILED(d->CheckMultisampleQualityLevels(retained.Format,n,&levels))||!levels)continue;
     retained.SampleDesc={n,0};
+    retained.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
     ComPtr<ID3D11Texture2D> surface;ComPtr<ID3D11RenderTargetView> target;
-    if(FAILED(d->CreateTexture2D(&retained,nullptr,&surface))||
-       FAILED(d->CreateRenderTargetView(surface.Get(),nullptr,&target)))continue;
-    view.pixels=surface;view.target=target;sampleCount=n;break;
+    if(FAILED(d->CreateTexture2D(&retained,nullptr,&surface))){
+     if(!mode)continue;
+     retained.BindFlags=D3D11_BIND_RENDER_TARGET;
+     if(FAILED(d->CreateTexture2D(&retained,nullptr,&surface)))continue;
+    }
+    if(FAILED(d->CreateRenderTargetView(surface.Get(),nullptr,&target)))continue;
+    if(!mode&&FAILED(d->CreateShaderResourceView(surface.Get(),nullptr,&retainedView)))continue;
+    view.pixels=surface;view.target=target;sampleCount=n;grid=scale;break;
    }
   }
   if(sampleCount==1){
+   retained.BindFlags=D3D11_BIND_RENDER_TARGET;
    retained.SampleDesc={1,0};
    check(d->CreateTexture2D(&retained,nullptr,&view.pixels));
    check(d->CreateRenderTargetView(view.pixels.Get(),nullptr,&view.target));
@@ -195,8 +288,30 @@ struct Engine {
   auto v=compile("vs","vs_5_0"),p=compile("ps","ps_5_0");
   check(d->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs));
   check(d->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,&ps));
+  boundPS=ps.Get();
+  try{
+   auto basic=compile("spritePS","ps_5_0");
+   check(d->CreatePixelShader(basic->GetBufferPointer(),basic->GetBufferSize(),nullptr,&spritePS));
+  }catch(const runtime_error&){spritePS.Reset();}
+  if((chain||grid>1)&&sampleCount>1){
+   try{
+    auto triangle=compile("screenVS","vs_5_0");
+    auto resolve=compile(grid>1?"resolveGrid":sampleCount>4?"resolveWide":sampleCount==4?"resolve4":"resolve2","ps_5_0");
+    check(d->CreateRenderTargetView(back.Get(),nullptr,&display));
+    if(!retainedView)check(d->CreateShaderResourceView(view.pixels.Get(),nullptr,&retainedView));
+    check(d->CreateVertexShader(triangle->GetBufferPointer(),triangle->GetBufferSize(),nullptr,&screenVS));
+    check(d->CreatePixelShader(resolve->GetBufferPointer(),resolve->GetBufferSize(),nullptr,&resolvePS));
+    if(grid==1)calibrate(compile("calibrationPS","ps_5_0").Get());
+   }catch(const runtime_error&){if(grid>1)throw;chain.Reset();partialFallbacks++;}
+  }
   if(portrait&&sampleCount>1){
    try{
+    for(UINT i=0;i<sampleCount;i++){
+     D3D11_BUFFER_DESC indexDesc={};indexDesc.ByteWidth=16;
+     indexDesc.Usage=D3D11_USAGE_IMMUTABLE;indexDesc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+     UINT values[4]={i,0,0,0};D3D11_SUBRESOURCE_DATA sd={values,0,0};
+     check(d->CreateBuffer(&indexDesc,&sd,&indices[i]));
+    }
     auto fine=compile("portraitPS","ps_5_0");
     samplePortrait=SUCCEEDED(d->CreatePixelShader(fine->GetBufferPointer(),fine->GetBufferSize(),nullptr,&portraitPS));
    }catch(const runtime_error&){samplePortrait=false;}
@@ -225,12 +340,20 @@ struct Engine {
   UINT stride=sizeof(Instance),offset=0;
   ctx->IASetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);ctx->IASetInputLayout(layout.Get());
   ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
+  ID3D11SamplerState* states[]={samples[1].Get(),samples[0].Get()};ctx->PSSetSamplers(0,2,states);
+  batch.reserve(1024);
   initCoverage();
   worker=thread([this]{run();});
  }
  void flush(){
-  if(batch.empty()){count=0;return;}
-  D3D11_MAPPED_SUBRESOURCE m={};check(ctx->Map(vb.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m));memcpy(m.pData,batch.data(),batch.size()*sizeof(Instance));ctx->Unmap(vb.Get(),0);
+  if(batch.empty()){count=0;plain=true;return;}
+  // Append until the instance buffer wraps. Previously even a one-quad
+  // batch discarded the entire dynamic buffer.
+  if(cursor+batch.size()>limit)cursor=0;
+  D3D11_MAPPED_SUBRESOURCE m={};
+  check(ctx->Map(vb.Get(),0,cursor?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m));
+  memcpy(static_cast<Instance*>(m.pData)+cursor,batch.data(),batch.size()*sizeof(Instance));
+  ctx->Unmap(vb.Get(),0);
   auto get=[&](unsigned id){return id&&id!=current?textures.at(id).srv.Get():nullptr;};
   ID3D11ShaderResourceView* resources[22]={};
   for(unsigned i=0;i<maskCount;i++)resources[18+i]=get(masks[i]);
@@ -240,30 +363,109 @@ struct Engine {
   for(unsigned i=0;i<count;i++)resources[i]=get(bound[i]);
   resources[16]=get(key.light);resources[17]=get(key.fog);
   ctx->PSSetShaderResources(0,22,resources);count=0;
-  ID3D11SamplerState* states[]={samples[1].Get(),samples[0].Get()};ctx->PSSetSamplers(0,2,states);
-  ctx->OMSetBlendState(blends[key.blend].Get(),nullptr,~0u);
-  if(fineActive!=key.fine){
-   fineActive=key.fine;ctx->PSSetShader(fineActive?portraitPS.Get():ps.Get(),nullptr,0);
+  if(activeBlend!=key.blend){
+   activeBlend=key.blend;ctx->OMSetBlendState(blends[activeBlend].Get(),nullptr,~0u);
   }
-  if(fineActive)portraitBatches++;
-  ctx->DrawInstanced(4,UINT(batch.size()),0,0);calls++;quads+=unsigned(batch.size());batch.clear();
+  auto shaderPS=key.fine?portraitPS.Get():plain&&!resetMasks&&spritePS?spritePS.Get():ps.Get();
+  if(boundPS!=shaderPS){boundPS=shaderPS;ctx->PSSetShader(boundPS,nullptr,0);}
+  plain=true;
+  const unsigned passes=key.fine?sampleCount:1;
+  if(key.fine)portraitBatches++;
+  for(unsigned i=0;i<passes;i++){
+   if(key.fine){
+    ctx->PSSetConstantBuffers(1,1,indices[i].GetAddressOf());
+    ctx->OMSetBlendState(blends[activeBlend].Get(),nullptr,1u<<i);
+   }
+   ctx->DrawInstanced(4,UINT(batch.size()),0,cursor);
+  }
+  if(key.fine)activeBlend=~0u;
+  cursor+=UINT(batch.size());calls+=passes;quads+=passes*unsigned(batch.size());batch.clear();
  }
  void erase(unsigned id){
   auto it=textures.find(id);
+  if(it!=textures.end()&&it->second.coverage.width)previousLayers.clear();
   if(it!=textures.end()){savedBytes-=savings(it->second);bytes-=4LL*it->second.w*it->second.h;textures.erase(it);}
  }
- void create(unsigned id,unsigned width,unsigned height,const float* pixels){
+ void create(unsigned id,unsigned width,unsigned height,const float* pixels,bool page=false){
   require(id&&width&&height&&width<=8192&&height<=8192);
   erase(id);require(textures.size()<32768&&bytes+4LL*width*height<=4096LL*1024*1024);
-  auto& t=textures[id]; t.w=width;t.h=height;
+  auto& t=textures[id]; t.w=width;t.h=height;t.page=page;
+  if(pixels&&width==1&&height==1){
+   unsigned pixel;memcpy(&pixel,pixels,sizeof(pixel));t.white=pixel==0xffffffffu;
+  }
   D3D11_TEXTURE2D_DESC desc={};desc.Width=width;desc.Height=height;desc.MipLevels=1;desc.ArraySize=1;
   desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
-  desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|(pixels?0:D3D11_BIND_RENDER_TARGET);
+  desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|(pixels||page?0:D3D11_BIND_RENDER_TARGET);
   D3D11_SUBRESOURCE_DATA init={pixels,width*4,0};
   check(d->CreateTexture2D(&desc,pixels?&init:nullptr,&t.pixels));
   check(d->CreateShaderResourceView(t.pixels.Get(),nullptr,&t.srv));
-  if(!pixels)check(d->CreateRenderTargetView(t.pixels.Get(),nullptr,&t.target));
+  if(!pixels&&!page)check(d->CreateRenderTargetView(t.pixels.Get(),nullptr,&t.target));
   bytes+=4LL*width*height;uploads++;
+ }
+ void calibrate(ID3DBlob* code){
+  ComPtr<ID3D11PixelShader> calibrator;
+  check(d->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&calibrator));
+  D3D11_TEXTURE2D_DESC desc={};
+  desc.Width=256*sampleCount;desc.Height=desc.MipLevels=desc.ArraySize=1;
+  desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=sampleCount;
+  desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> input,table;
+  ComPtr<ID3D11RenderTargetView> target;
+  check(d->CreateTexture2D(&desc,nullptr,&input));
+  check(d->CreateRenderTargetView(input.Get(),nullptr,&target));
+  desc.SampleDesc.Count=1;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+  check(d->CreateTexture2D(&desc,nullptr,&table));
+  check(d->CreateShaderResourceView(table.Get(),nullptr,&rounding));
+  ctx->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
+  D3D11_VIEWPORT port={0,0,float(desc.Width),1,0,1};ctx->RSSetViewports(1,&port);
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  ctx->VSSetShader(screenVS.Get(),nullptr,0);ctx->PSSetShader(calibrator.Get(),nullptr,0);
+  ctx->Draw(3,0);
+  ctx->OMSetRenderTargets(0,nullptr,nullptr);
+  ctx->ResolveSubresource(table.Get(),0,input.Get(),0,desc.Format);
+  ctx->PSSetShaderResources(23,1,rounding.GetAddressOf());
+ }
+ void transferFull(){
+  auto& t=textures.at(0);
+  if(grid>1){
+   RECT full={0,0,LONG(t.w),LONG(t.h)};
+   transferRects(&full,1);return;
+  }
+  if(sampleCount>1){
+   ctx->ResolveSubresource(back.Get(),0,t.pixels.Get(),0,DXGI_FORMAT_R8G8B8A8_UNORM);
+   resolves++;
+  }else ctx->CopyResource(back.Get(),t.pixels.Get());
+ }
+ void transferRects(const RECT* rects,unsigned n){
+  // Every changed region is copied from the complete retained surface,
+  // including overlaps with earlier frames. No reliance on back buffer age.
+  if(sampleCount==1){
+   auto& t=textures.at(0);
+   for(unsigned i=0;i<n;i++){
+    const auto& r=rects[i];
+    D3D11_BOX box={UINT(r.left),UINT(r.top),0,UINT(r.right),UINT(r.bottom),1};
+    ctx->CopySubresourceRegion(back.Get(),0,box.left,box.top,0,t.pixels.Get(),0,&box);
+   }
+   return;
+  }
+  ctx->OMSetRenderTargets(1,display.GetAddressOf(),nullptr);
+  const auto& screen=textures.at(0);
+  D3D11_VIEWPORT vp={0,0,float(screen.w),float(screen.h),0,1};ctx->RSSetViewports(1,&vp);
+  ctx->OMSetBlendState(nullptr,nullptr,~0u);activeBlend=~0u;
+  ctx->IASetInputLayout(nullptr);
+  ctx->VSSetShader(screenVS.Get(),nullptr,0);
+  ctx->PSSetShader(resolvePS.Get(),nullptr,0);
+  ctx->PSSetShaderResources(22,1,retainedView.GetAddressOf());
+  for(unsigned i=0;i<n;i++){
+   ctx->RSSetScissorRects(1,rects+i);ctx->Draw(3,0);
+  }
+  ID3D11ShaderResourceView* empty=nullptr;
+  ctx->PSSetShaderResources(22,1,&empty);
+  ctx->OMSetRenderTargets(0,nullptr,nullptr);
+  ctx->IASetInputLayout(layout.Get());
+  ctx->VSSetShader(vs.Get(),nullptr,0);
+  ctx->PSSetShader(boundPS,nullptr,0);
+  resolves++;
  }
  void snapshot(){
   auto& t=textures.at(0);D3D11_TEXTURE2D_DESC desc={};back->GetDesc(&desc);
@@ -280,13 +482,23 @@ struct Engine {
   auto take=[&](size_t n){require(n<=data.size()-off);auto p=data.data()+off;off+=n;return p;};
   auto number=[&](){float v=*take(1);require(v>=0&&v<16777216&&floorf(v)==v);return unsigned(v);};
   auto start=chrono::steady_clock::now();
-  bool changed=false;
+  bool changed=false,whole=false;
+  RECT rects[6];unsigned dirtyCount=0,dirtyPixels=0;
   while(off<data.size()){
    unsigned op=number();
-   if(op!=4)flush();
+   if(op!=4&&op!=11&&op!=12)flush();
    if(op==1){
     unsigned id=number(),x=number(),y=number();require(x<=8192&&y<=8192);
     create(id,x,y,take(size_t(x)*y));
+   }else if(op==10){
+    // Lazily allocate one page for many padded game sprites.
+    unsigned id=number(),left=number(),top=number(),x=number(),y=number();
+    require(id&&x&&y&&left+x<=1024&&top+y<=1024);
+    auto pixels=take(size_t(x)*y);
+    if(!textures.count(id))create(id,1024,1024,nullptr,true);
+    auto& page=textures.at(id);require(page.page);
+    D3D11_BOX box={left,top,0,left+x,top+y,1};
+    ctx->UpdateSubresource(page.pixels.Get(),0,&box,pixels,x*4,0);
    }else if(op==2){
     unsigned id=number();require(id);erase(id);
    }else if(op==3||op==8){
@@ -300,22 +512,32 @@ struct Engine {
     if(current&&(!textures.count(current)||textures.at(current).w!=tw||textures.at(current).h!=th))create(current,tw,th,nullptr);
     auto& t=textures.at(current);require(t.target.Get()!=nullptr);
     if(current){
+     if(op==8||t.coverage.width)previousLayers.clear();
      savedBytes-=savings(t);t.coverage=Coverage{};
      if(op==8){auto& c=t.coverage;c.x=left;c.y=top;c.width=x;c.height=y;savedBytes+=savings(t);}
     }else changed=changed||clear!=0;
     ID3D11ShaderResourceView* empty[22]={};ctx->PSSetShaderResources(0,22,empty);
     ctx->OMSetRenderTargets(1,t.target.GetAddressOf(),nullptr);
-    D3D11_VIEWPORT vp={-float(left),-float(top),float(current?x:t.w),float(current?y:t.h),0,1};ctx->RSSetViewports(1,&vp);
+    D3D11_VIEWPORT vp={-float(left),-float(top),float(current?x:t.w*grid),float(current?y:t.h*grid),0,1};ctx->RSSetViewports(1,&vp);
     D3D11_RECT rect={0,0,LONG(t.w),LONG(t.h)};
     FLOAT color[]={0,0,0,current?0.f:1.f};
     if(clear==2){
      require(!current);
      rect={LONG(number()),LONG(number()),LONG(number()),LONG(number())};
      require(rect.left>=0&&rect.top>=0&&rect.left<rect.right&&rect.top<rect.bottom&&rect.right<=LONG(t.w)&&rect.bottom<=LONG(t.h));
-     ctx1->ClearView(t.target.Get(),color,&rect,1);
-    }else if(clear)ctx->ClearRenderTargetView(t.target.Get(),color);
-    ctx->RSSetScissorRects(1,&rect);
-    if(!current)plan(data,off);
+    }
+    if(!current){
+     if(clear==2&&dirtyCount<6){
+      rects[dirtyCount++]=rect;
+      dirtyPixels+=unsigned((rect.right-rect.left)*(rect.bottom-rect.top));
+     }else whole=true;
+    }
+    auto physical=rect;
+    if(!current&&grid>1)physical={rect.left*2,rect.top*2,rect.right*2,rect.bottom*2};
+    if(clear==2)ctx1->ClearView(t.target.Get(),color,&physical,1);
+    else if(clear)ctx->ClearRenderTargetView(t.target.Get(),color);
+    ctx->RSSetScissorRects(1,&physical);
+    if(!current)plan(data,off,rect);
    }else if(op==9){
     require(current&&textures.at(current).coverage.width);
     ctx->OMSetRenderTargets(0,nullptr,nullptr);
@@ -327,22 +549,41 @@ struct Engine {
     masks[maskCount]=number();auto target=mappings+16*maskCount++;
     memcpy(target,take(16),16*sizeof(float));for(int j=0;j<16;j++)require(isfinite(target[j]));
     target[0]*=w;target[1]*=h;target[4]*=w;target[5]*=h;
-   }else if(op==4){
-    Key k={number(),number(),number(),number(),number()};require(k.blend<4&&k.sampler<2&&k.id&&k.id!=current);
-    const auto fields=take(28);
-    k.fine=samplePortrait&&!current&&(fields[23]==-1||fields[23]==-2)&&textures.at(k.id).coverage.width;
+   }else if(op==4||op==11||op==12){
+    const size_t offset=off-1;
+    Key k={};k.id=number();require(k.id&&k.id!=current);
+    Instance item;auto v=item.v;
+    if(op==4){
+     k.blend=number();k.sampler=number();k.light=number();k.fog=number();
+     require(k.blend<4&&k.sampler<2);
+     memcpy(v,take(28),sizeof(Instance));
+    }else{
+     unsigned flags=number();require(flags<16);
+     k.blend=flags&3;k.sampler=(flags>>2)&1;
+     auto box=take(4);
+     v[0]=v[4]=box[0];v[1]=v[3]=box[1];v[2]=v[6]=box[2];v[5]=v[7]=box[3];
+     if(op==11){memcpy(v+8,take(4),4*sizeof(float));v[23]=*take(1);require(v[23]>=0);}
+     else{v[8]=v[9]=v[23]=0;v[10]=v[11]=1;}
+     memcpy(v+12,take(4),4*sizeof(float));
+     v[16]=v[17]=0;v[18]=w;v[19]=h;
+     v[20]=float(flags>>3);v[21]=v[24]=0;v[22]=v[25]=v[26]=v[27]=1;
+    }
+    k.fine=samplePortrait&&!current&&(v[23]==-1||v[23]==-2)&&textures.at(k.id).coverage.width;
     if(k.fine!=key.fine||k.blend!=key.blend||k.light!=key.light||k.fog!=key.fog||batch.size()==limit)flush();
     unsigned slot=0;while(slot<count&&bound[slot]!=k.id)slot++;
     if(slot==16){flush();slot=0;}
     if(slot==count)bound[count++]=k.id;
-    key=k;Instance item;auto v=item.v;memcpy(v,fields,sizeof(Instance));
+    key=k;
     for(unsigned j=0;j<28;j++)if(!isfinite(v[j]))throw runtime_error("Invalid instance field "+to_string(j));
     v[20]+=float(2*(slot+(k.sampler?0:16)));
     for(int j:{0,2,4,6,16,18}){v[j]/=w;v[j+1]/=h;}
     const auto& texture=textures.at(k.id);
+    if(texture.white)v[20]=64;
     if(v[23]<0&&(!texture.coverage.width||current))v[23]=0;
+    if(op==4)plain=plain&&v[16]==0&&v[17]==0&&v[18]==1&&v[19]==1&&v[21]==0&&
+                      v[22]==1&&v[23]>=0&&v[24]==0&&v[25]==1&&v[26]==1&&v[27]==1;
     if(!current)changed=true;
-    emit(item,texture,off-34);
+    emit(item,texture,offset);
     if(maskCount)flush();
    }else if(op==5||op==6){
     require(!current&&off==data.size());
@@ -352,13 +593,25 @@ struct Engine {
      unchanged++;submitUs+=chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now()-start).count();
      continue;
     }
-    if(sampleCount>1){
-     ctx->ResolveSubresource(back.Get(),0,textures.at(0).pixels.Get(),0,DXGI_FORMAT_R8G8B8A8_UNORM);
-     resolves++;
-    }else ctx->CopyResource(back.Get(),textures.at(0).pixels.Get());
+    const bool snap=capture.exchange(false);
+    const auto& t=textures.at(0);
+    const unsigned area=t.w*t.h;
+    bool partial=chain&&frames.load()&&!whole&&!redraw&&!snap&&dirtyCount&&dirtyPixels<area/4;
+    if(partial)transferRects(rects,dirtyCount);else transferFull();
     submitUs+=chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now()-start).count();
-    if(capture.exchange(false))snapshot();
-    HRESULT status=swap->Present(0,0);check(status);
+    if(snap)snapshot();
+    HRESULT status=S_OK;
+    if(partial){
+     DXGI_PRESENT_PARAMETERS p={dirtyCount,rects,nullptr,nullptr};
+     status=chain->Present1(0,0,&p);
+     if(FAILED(status)){
+      // Some drivers reject dirty rectangles. Keep the original full
+      // presentation path available for the rest of the session.
+      partial=false;chain.Reset();partialFallbacks++;transferFull();
+     }else partialPresents++;
+    }
+    if(!partial)status=swap->Present(0,0);
+    check(status);presentPixels+=partial?dirtyPixels:area;
     if(status==DXGI_STATUS_OCCLUDED)refresh=true;
     frames++;
    }else throw runtime_error("Unknown KD11 opcode");
@@ -391,10 +644,20 @@ static napi_value call(napi_env env,napi_callback_info ci){
   if(n>1)require(napi_get_buffer_info(env,a[1],&data,&len)==napi_ok);
   if(op==0){
    require((len==16||len==24)&&!engine);auto v=(unsigned*)data;
-   auto e=make_unique<Engine>();e->init(*(HWND*)data,v[2],v[3],len==24?v[4]:1,len==24&&v[5]!=0);engine=e.release();
+   auto e=make_unique<Engine>();e->init(*(HWND*)data,v[2],v[3],len>=24?v[4]:1,len>=24&&v[5]!=0);engine=e.release();
+  }
+  if(op==10){
+   ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+   ComPtr<IDXGIAdapter> gpu;check(factory->EnumAdapters(0,&gpu));
+   napi_create_string_utf8(env,adapterName(gpu.Get()).c_str(),NAPI_AUTO_LENGTH,&out);return out;
   }
   if(op==6){cleanup(nullptr);napi_get_undefined(env,&out);return out;}
   require(engine!=nullptr);auto& e=*engine;
+  if(op==8){
+   // Queue depth only. Avoid building a second statistics object per packet.
+   if(e.stop){lock_guard<mutex> g(e.lock);throw runtime_error(e.error);}
+   napi_create_uint32(env,e.pending.load(),&out);return out;
+  }
   if(op==1){
    require(len>0&&len%4==0&&len<=128*1024*1024);
    {lock_guard<mutex> g(e.lock);if(e.stop)throw runtime_error(e.error);require(e.pending<16);
@@ -418,9 +681,14 @@ static napi_value call(napi_env env,napi_callback_info ci){
   auto stat=[&](const char* name,double value){napi_value val;napi_create_double(env,value,&val);napi_set_named_property(env,out,name,val);};
   stat("frames",e.frames);stat("draws",e.calls);stat("quads",e.quads);stat("pending",e.pending);
   stat("requestedSamples",e.requested);stat("samples",e.sampleCount);
+  stat("grid",e.grid);stat("effectiveSamples",e.sampleCount*e.grid*e.grid);
+  if(op==0)stat("initThread",GetCurrentThreadId());
   stat("portraitAA",e.samplePortrait);stat("portraitBatches",e.portraitBatches);stat("resolves",e.resolves);
+  stat("partialPresents",e.partialPresents);stat("partialFallbacks",e.partialFallbacks);
+  stat("presentPixels",double(e.presentPixels.load()));
   stat("unchanged",e.unchanged);stat("compactBytes",double(e.savedBytes.load()));
   stat("maps",e.mapsReady);stat("coverageErrors",e.mapFailures);stat("plans",e.plans);
+  stat("planHits",e.planHits);
   stat("coveredTexels",double(e.coveredTexels.load()));stat("emptyTexels",double(e.emptyTexels.load()));
   stat("textureBytes",double(e.bytes.load()));stat("uploads",e.uploads);stat("submitMs",double(e.submitUs.load())*.001);
   napi_value name;napi_create_string_utf8(env,e.adapter.c_str(),NAPI_AUTO_LENGTH,&name);napi_set_named_property(env,out,"adapter",name);

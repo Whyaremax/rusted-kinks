@@ -1,9 +1,17 @@
-# Rusted Kinks (KD Hybrid)
+# Rusted Kinks 0.1.7
+
+kinky dungeon 5.5.14, windows x64
+
+[download the patch](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7)
+
+pixi is still the default. native dx11 and lazy loading are in mod configuration > rusted kinks > graphics. restart kd after switching renderers.
+
+## older kd hybrid builds
 
 Rusted Kinks is an early Rust/WASM and JavaScript performance layer for Kinky
 Dungeon. The game and its normal mod loader are still required.
 
-This release branch targets **KD 5.5.6 / Pixi 7.2.1**. Download a manager or setup
+The older manager targets **KD 5.5.6 / Pixi 7.2.1**. Download a manager or setup
 archive from [Releases](https://github.com/Whyaremax/rusted-kinks/releases).
 
 ## Install

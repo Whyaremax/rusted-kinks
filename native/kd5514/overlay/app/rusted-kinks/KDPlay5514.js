@@ -1,63 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Optional laptop presets. Change only runtime values. No saved preference writes.
-(() => {
-  'use strict';
-  const mode=document.currentScript?.dataset?.mode || globalThis.KDLabPower;
-  if (!['laptop','battery'].includes(mode) || globalThis.KDPlayPower ||
-      globalThis.PIXI?.VERSION!=='7.2.1' || typeof PIXIapp==='undefined')return;
-  const low=mode==='battery', app=PIXIapp;
-  const active=low?30:60, idle=low?15:30;
-  function resolutionLimit(){
-    KDModelResolutionListIndex=KDResolutionListIndex=1;
-    KDModelResolution=KDResolution=resolution=1;
-    PIXI.settings.FILTER_RESOLUTION=1;
-    if(app.renderer.resolution!==1||app.view.width!==PIXIWidth){
-      app.renderer.resolution=1;
-      app.renderer.resize(PIXIWidth,PIXIHeight);
-    }
-  }
-  resolutionLimit();
-  if(document.readyState!=='complete')window.addEventListener('load',resolutionLimit,{once:true});
-  // Use only the game's built-in lower-resolution model atlas names. The map,
-  // text and ZIP-provided art are left at their own native asset resolutions.
-  const atlas=KDGetModelAtlasURL;
-  const originalFolders=new Set(Object.keys(KDModelAtlases));
-  KDGetModelAtlasURL=function KDPlayAtlas(folder,mobile){
-    return atlas(folder,mobile===undefined && originalFolders.has(folder)?true:mobile);
-  };
-  if(app.ticker===PIXI.Ticker.shared)return;
-  const shared=PIXI.Ticker.shared;
-  const existing=shared.maxFPS, display=app.ticker.maxFPS;
-  let until=performance.now()+1300, lastTick=-1,screen='',limit=0, resting=false;
-  function wake(){
-    until=performance.now()+1300;
-    if(resting){
-      if(Math.abs(shared.maxFPS-30)<0.01)shared.maxFPS=existing;
-      resting=false;
-    }
-  }
-  for(const e of ['keydown','pointerdown','pointermove','wheel','touchstart','focus','visibilitychange'])
-    window.addEventListener(e,wake,{passive:true,capture:true});
-  function pace(){
-    if(lastTick!==KinkyDungeonCurrentTick||screen!==KinkyDungeonDrawState){
-      lastTick=KinkyDungeonCurrentTick;screen=KinkyDungeonDrawState;wake();
-    }
-    const interacting=performance.now()<until;
-    const rate=document.hidden?10:!document.hasFocus()?Math.min(idle,15):interacting?active:idle;
-    if(limit!==rate){
-      limit=rate;
-      app.ticker.maxFPS=display>0?Math.min(rate,display):rate;
-    }
-    if(low && !resting && !interacting && (!existing || existing>30) && shared.maxFPS===existing){
-      shared.maxFPS=30;
-      resting=true;
-    }
-  }
-  PIXI.Ticker.shared.add(pace);
-  globalThis.KDPlayPower={mode,active,idle,get limit(){return limit;}};
-})();
-
-// SPDX-License-Identifier: MPL-2.0
 // KD 5.5.14 / Pixi 7.2.1. Compact storage for flat portrait layers only.
 (() => {
   'use strict';
@@ -74,9 +15,18 @@
   }
   if (fingerprint(render) !== 3547308286 || fingerprint(clear) !== 2424522057) return;
   const saved = new WeakMap();
-  let scratch, disabled=false;
-  const stats = {copies:0, hits:0, released:0, restores:0, errors:0, bytes:0, full:0};
+  let scratch, disabled=false,lastCopy=0,releasedAt=-Infinity;
+  const stats = {copies:0, hits:0, released:0, restores:0, errors:0, bytes:0, full:0, sourceDisposals:0, sourceBytes:0,trimmed:0};
   globalThis.KDPlayStats = () => ({...stats, disabled, scratch: scratch?.baseTexture?.realWidth * scratch?.baseTexture?.realHeight * 4 || 0});
+  // Scratch is never displayed. Release this one large temporary surface
+  // between outfit changes, with a cooldown for repeated edits.
+  PIXIapp.ticker.add(()=>{
+    if(!scratch)return;
+    const now=performance.now();
+    if(now-lastCopy<10000||now-releasedAt<45000||r.renderTexture.current===scratch||r.gl.isContextLost())return;
+    scratch.destroy(true);scratch=undefined;releasedAt=now;
+    stats.scratchReleases=(stats.scratchReleases||0)+1;
+  });
   function discard(s) {
     const info=saved.get(s.rt);
     if(!info)return;
@@ -120,6 +70,44 @@
       return result;
     };
   }
+  // Pixi's getBounds includes the transparent margins removed by the atlas
+  // packer. Simple sprites already expose the transformed, trimmed vertices.
+  // Leave a full filter footprint around them and fall back for custom shaders.
+  function margin(o){
+    let pad=0;
+    for(const f of o.filters||[]){
+      if(f?.enabled===false)continue;
+      switch(f?.constructor){
+        case DisplaceFilter:
+          pad+=Math.max(Math.abs(f.scale.x),Math.abs(f.scale.y));break;
+        case EraseFilter:case HSLFilter:case PIXI.filters.AdjustmentFilter:break;
+        default:return NaN;
+      }
+      pad+=f.padding||0;
+    }
+    return pad;
+  }
+  function drawnBounds(root){
+    if(root.parent||root.mask)return;
+    const outer=margin(root);
+    if(!Number.isFinite(outer))return;
+    let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+    for(const child of root.children){
+      if(!child.visible||!child.renderable||child.worldAlpha<=0)continue;
+      if(child.constructor!==PIXI.Sprite||child.mask||child.shader||child.pluginName!=='batch'||
+         child.calculateVertices!==PIXI.Sprite.prototype.calculateVertices||!child.texture?.valid)return;
+      const pad=outer+margin(child);
+      if(!Number.isFinite(pad))return;
+      child.calculateVertices();
+      const v=child.vertexData;
+      if(v?.length!==8)return;
+      for(let i=0;i<8;i+=2){
+        left=Math.min(left,v[i]-pad);top=Math.min(top,v[i+1]-pad);
+        right=Math.max(right,v[i]+pad);bottom=Math.max(bottom,v[i+1]+pad);
+      }
+    }
+    if(right>left&&bottom>top)return {left,top,right,bottom};
+  }
   function region(s) {
     const src=s.rt.baseTexture, w=src.realWidth,h=src.realHeight;
     if(w<512 || h<512 || src.multisample>0 || !s.container.children.length) return;
@@ -130,15 +118,18 @@
       if(child.filterArea || (child!==s.container && child.children?.length))return;
       if(child.filters)for(const f of child.filters)pad+=Math.ceil((f.padding||0)*scale);
     }
-    const x=Math.max(0,Math.floor(b.left*scale)-pad);
-    const y=Math.max(0,Math.floor(b.top*scale)-pad);
-    const right=Math.min(w,Math.ceil(b.right*scale)+pad);
-    const bottom=Math.min(h,Math.ceil(b.bottom*scale)+pad);
+    const trimmed=drawnBounds(s.container),box=trimmed||b;
+    if(trimmed)stats.trimmed++;
+    const x=Math.max(0,Math.floor(box.left*scale)-pad);
+    const y=Math.max(0,Math.floor(box.top*scale)-pad);
+    const right=Math.min(w,Math.ceil(box.right*scale)+pad);
+    const bottom=Math.min(h,Math.ceil(box.bottom*scale)+pad);
     if(!(right>x && bottom>y && (right-x)*(bottom-y)<w*h*0.70))return;
     return new PIXI.Rectangle(x,y,right-x,bottom-y);
   }
   function copyLayer(s,rect,info){
     const t=s.rt, src=t.baseTexture;
+    lastCopy=performance.now();
     if(!scratch || scratch.width!==t.width || scratch.height!==t.height || scratch.resolution!==t.resolution){
       if(scratch)scratch.destroy(true);
       scratch=PIXI.RenderTexture.create({width:t.width,height:t.height,resolution:t.resolution,scaleMode:src.scaleMode});
@@ -164,6 +155,18 @@
     const x=rect.left*dx,y=rect.top*dy,x2=rect.right*dx,y2=rect.bottom*dy;
     info.quad=[x,y,x2,y,x,y2,x2,y2];
     bind(s,info);
+    // A newly built plane may have been displayed while the outfit was
+    // loading. In that case Pixi already allocated its full-size backing.
+    // Keep KD's reusable RT and geometry, but release the redundant GPU
+    // allocation once the only active plane samples the smaller copy.
+    // discard() clears lhash before a switch back to the original target.
+    if(src._glTextures?.[r.CONTEXT_UID] && src instanceof PIXI.BaseRenderTexture &&
+       r.renderTexture.current!==t && s.mesh.texture===info.texture &&
+       KDRTActive.get(s.mesh)===t && !src.destroyed){
+      src.dispose();
+      stats.sourceDisposals++;
+      stats.sourceBytes+=info.full;
+    }
     s.lhash=s.hash;
     stats.copies++;
   }

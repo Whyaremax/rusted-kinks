@@ -7,7 +7,18 @@ unsigned capacity=0;
 atomic<unsigned> mapsReady{0},mapFailures{0},plans{0};
 atomic<unsigned long long> coveredTexels{0},emptyTexels{0};
 atomic<long long> savedBytes{0};
-unordered_map<size_t,TilePlan> visible;
+// Only the most recent stack is retained. The packet offset can change
+// when unrelated parts of the HUD are culled, so key by ordered records.
+vector<size_t> candidates;
+vector<TilePlan> visible;
+vector<float> previousLayers;
+size_t nextLayer=0;
+float previousWidth=0,previousHeight=0;
+unsigned reusedPlans=0;
+unsigned long long reusedCovered=0,reusedEmpty=0;
+atomic<unsigned> planHits{0};
+float clipLeft=0,clipTop=0,clipRight=0,clipBottom=0;
+bool partialClip=false;
 void initCoverage(){
  ComPtr<ID3DBlob> code;
  if(SUCCEEDED(D3DCompile(coverageShader,sizeof(coverageShader)-1,nullptr,nullptr,nullptr,"cs","cs_5_0",
@@ -56,14 +67,44 @@ bool available(Texture& t){
 }
 // Match by the entire screen transform and original texel grid. No coverage is shared
 // between differently aligned layers, even if their bounding boxes overlap.
-void plan(const vector<float>& data,size_t first){
- visible.clear();
- size_t end=first;
- while(data.size()-end>=34&&data[end]==4)end+=34;
+void plan(const vector<float>& data,size_t first,const RECT& clip){
+ const auto& screen=textures.at(0);
+ partialClip=clip.left>0||clip.top>0||clip.right<LONG(screen.w)||clip.bottom<LONG(screen.h);
+ if(partialClip){
+  // Compare normalized positions before appending tiles to the dynamic
+  // instance buffer. Allow a physical pixel on each side for rasterization.
+  clipLeft=(clip.left-1.f)/screen.w;clipTop=(clip.top-1.f)/screen.h;
+  clipRight=(clip.right+1.f)/screen.w;clipBottom=(clip.bottom+1.f)/screen.h;
+ }
+ candidates.clear();nextLayer=0;
+ // Compact sprites have no portrait marker. Collect just the full records
+ // eligible for coverage in this target, then visit those front to back.
+ for(size_t i=first;i<data.size();){
+  float op=data[i];
+  size_t length=op==4?34:op==11?16:op==12?11:0;
+  if(!length||length>data.size()-i)break;
+  if(op==4&&data[i+29]==-1)candidates.push_back(i);
+  i+=length;
+ }
+ if(candidates.empty())return;
+ bool match=previousLayers.size()==34*candidates.size()&&w==previousWidth&&h==previousHeight;
+ for(size_t i=0;match&&i<candidates.size();i++)
+  match=!memcmp(previousLayers.data()+34*i,data.data()+candidates[i],34*sizeof(float));
+ if(match){
+  plans+=reusedPlans;coveredTexels+=reusedCovered;emptyTexels+=reusedEmpty;
+  planHits++;return;
+ }
+ // Never snapshot a stack while its asynchronous coverage readback is
+ // pending. A new bind or a released portrait also invalidates the cache.
+ previousLayers.clear();
+ bool cacheable=candidates.size()<=128;
+ visible.resize(candidates.size());
+ for(auto& item:visible){item.valid=false;item.rects.clear();}
+ unsigned made=0;
  vector<Grid> grids;
  unsigned long long covered=0,empty=0;
- for(size_t j=end;j>first;){
-  j-=34;auto v=data.data()+j+6;
+ for(size_t i=candidates.size();i-- >0;){
+  size_t j=candidates[i];auto v=data.data()+j+6;
   if(v[23]!=-1||data[j+2]!=0||data[j+4]!=0||data[j+5]!=0||
      v[15]!=1||v[16]>0||v[17]>0||v[18]<w||v[19]<h||
      v[0]!=v[4]||v[1]!=v[3]||v[2]!=v[6]||v[5]!=v[7]||
@@ -71,18 +112,19 @@ void plan(const vector<float>& data,size_t first){
   float id=data[j+1];if(!(id>0&&id<16777216&&floorf(id)==id))continue;
   auto it=textures.find(unsigned(id));if(it==textures.end())continue;
   auto& t=it->second;auto& c=t.coverage;
-  if(!c.width||abs(v[2]-v[0])*textures.at(0).w/w<c.width*.25f||
-     abs(v[5]-v[1])*textures.at(0).h/h<c.height*.25f||!available(t))continue;
-  Grid* grid=nullptr;
+  if(!c.width||abs(v[2]-v[0])*screen.w/w<c.width*.25f||
+     abs(v[5]-v[1])*screen.h/h<c.height*.25f)continue;
+  if(!available(t)){cacheable=false;continue;}
+  Grid* aligned=nullptr;
   for(auto& g:grids)if(g.x==v[0]&&g.y==v[1]&&g.right==v[2]&&g.bottom==v[5]&&
-      g.width==c.width&&g.height==c.height){grid=&g;break;}
+      g.width==c.width&&g.height==c.height){aligned=&g;break;}
   const unsigned stride=(c.width+15)/16,cols=(t.w+15)/16,rows=(t.h+15)/16;
-  if(!grid){
+  if(!aligned){
    if(grids.size()>=16)continue;
    grids.push_back({v[0],v[1],v[2],v[5],c.width,c.height,vector<unsigned char>(stride*((c.height+15)/16))});
-   grid=&grids.back();
+   aligned=&grids.back();
   }
-  auto& result=visible[j];result.valid=true;plans++;
+  auto& result=visible[i];result.valid=true;made++;
   auto& rects=result.rects;
   vector<size_t> above(cols,SIZE_MAX);
   for(unsigned y=0;y<rows;y++){
@@ -91,7 +133,7 @@ void plan(const vector<float>& data,size_t first){
     bool draw=false;
     if(x<cols){
      unsigned flags=c.flags[y*cols+x];
-     auto& top=grid->opaque[(c.y/16+y)*stride+c.x/16+x];
+     auto& top=aligned->opaque[(c.y/16+y)*stride+c.x/16+x];
      unsigned area=min(16u,t.w-16*x)*min(16u,t.h-16*y);
      if(!(flags&1))empty+=area;
      else if(top)covered+=area;
@@ -110,10 +152,19 @@ void plan(const vector<float>& data,size_t first){
   // Pathological checkerboard masks are cheaper to draw as one rectangle.
   if(rects.size()>1024)result.valid=false;
  }
- coveredTexels+=covered;emptyTexels+=empty;
+ plans+=made;coveredTexels+=covered;emptyTexels+=empty;
+ if(cacheable&&made){
+  previousLayers.reserve(34*candidates.size());
+  for(size_t j:candidates)previousLayers.insert(previousLayers.end(),data.data()+j,data.data()+j+34);
+  previousWidth=w;previousHeight=h;
+  reusedPlans=made;reusedCovered=covered;reusedEmpty=empty;
+ }
 }
 void emit(const Instance& original,const Texture& t,size_t index){
  const auto& c=t.coverage;
+ const TilePlan* tiles=nullptr;
+ if(!current&&nextLayer<candidates.size()&&candidates[nextLayer]==index)
+  tiles=&visible[nextLayer++];
  auto push=[&](const Instance& item){batch.push_back(item);};
  if(!c.width){push(original);return;}
  Instance item=original;auto v=item.v;
@@ -127,15 +178,16 @@ void emit(const Instance& original,const Texture& t,size_t index){
  const float left=v[0]+dx*c.x,top=v[1]+dy*c.y;
  // Evaluate UV from the pixel center. Every tile and the unsplit control use
  // exactly the same expression, including for a horizontally mirrored portrait.
- v[8]=left*textures.at(0).w;v[9]=top*textures.at(0).h;
- v[10]=1.f/(dx*t.w*textures.at(0).w);v[11]=1.f/(dy*t.h*textures.at(0).h);
+ v[8]=left*textures.at(0).w*grid;v[9]=top*textures.at(0).h*grid;
+ v[10]=1.f/(dx*t.w*textures.at(0).w*grid);v[11]=1.f/(dy*t.h*textures.at(0).h*grid);
  auto rect=[&](TileRect r){
   v[0]=v[4]=left+dx*r.l;v[2]=v[6]=left+dx*r.r;
   v[1]=v[3]=top+dy*r.t;v[5]=v[7]=top+dy*r.b;
+  if(partialClip&&(max(v[0],v[2])<clipLeft||min(v[0],v[2])>clipRight||
+                   max(v[1],v[5])<clipTop||min(v[1],v[5])>clipBottom))return;
   push(item);
  };
- auto p=visible.find(index);
- if(p==visible.end()||!p->second.valid||batch.size()+p->second.rects.size()>limit)
+ if(!tiles||!tiles->valid||batch.size()+tiles->rects.size()>limit)
   rect({0,0,t.w,t.h});
- else for(auto& r:p->second.rects)rect(r);
+ else for(auto& r:tiles->rects)rect(r);
 }

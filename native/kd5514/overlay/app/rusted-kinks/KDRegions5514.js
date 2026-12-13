@@ -12,13 +12,40 @@
   },{once:true});
   function install(app){
     const r=app.renderer,gl=r.gl,stage=app.stage;
-    const stats={full:0,partial:0,unchanged:0,area:0,rects:0,copies:0,errors:0,checks:0,diff:0,max:0,reasons:{}};
+    const stats={full:0,partial:0,unchanged:0,area:0,rects:0,copies:0,errors:0,checks:0,diff:0,max:0,warmersSkipped:0,reasons:{}};
     globalThis.KDDirtyStats=()=>({...stats});
     if(r.context.webGLVersion!==2 || !gl.getContextAttributes()?.preserveDrawingBuffer||gl.getContextAttributes().alpha||
        stage.render!==PIXI.Container.prototype.render||typeof KinkyDungeonAdvanceTime==='undefined'){
       stats.unsupported=true;return;
     }
     const system=r.objectRenderer, render=system.render, native=stage.render;
+    // Pixi 7.2.1 starts a new CONTEXT_UID on recovery, but retains the old
+    // managed texture list. Retire only handles from this lost GL context.
+    r.view.addEventListener('webglcontextlost',()=>{
+      const manager=r.texture,uid=r.CONTEXT_UID,list=manager?.managedTextures;
+      if(!gl.isContextLost()||!Array.isArray(list)||manager.CONTEXT_UID!==uid)return;
+      let keep=0;
+      for(const b of list){
+        if(!b?._glTextures?.[uid]){list[keep++]=b;continue}
+        b.off('dispose',manager.destroyTexture,manager);
+        delete b._glTextures[uid];
+      }
+      stats.retiredHandles=(stats.retiredHandles||0)+list.length-keep;
+      list.length=keep;
+    });
+    r.view.addEventListener('webglcontextrestored',()=>{
+      // Pixi restores immediately. KD's delayed second attempt at 2s
+      // would generate INVALID_OPERATION on the healthy context.
+      const ext=gl.getExtension('WEBGL_lose_context');
+      if(!ext||!Object.isExtensible(ext)||Object.hasOwn(ext,'restoreContext'))return;
+      const restore=ext.restoreContext;
+      function retry(){
+        if(gl.isContextLost())return restore.call(ext);
+        stats.duplicateRestores=(stats.duplicateRestores||0)+1;
+      }
+      try{Object.defineProperty(ext,'restoreContext',{configurable:true,writable:true,value:retry})}catch{return}
+      setTimeout(()=>{if(ext.restoreContext===retry)delete ext.restoreContext},2500);
+    });
     const records=new WeakMap(), list=[], boxes=[], old=[];
     let W,H,scale,turn,screen,map,cache,back,valid=false,ready=false;
     let n=0,seq=0,cut=0,frame=0,reason='',stop=false,pending=false;
@@ -276,6 +303,55 @@
     r.on('resize',release);
     document.addEventListener('visibilitychange',()=>{valid=ready=false});
     globalThis.KDRegionInvalidate=()=>{valid=ready=false;visibility.clean()};
+    // These built-in image sheets are sampled to bake model layers and
+    // masks. A cold backing can be recreated from its decoded source. Never
+    // evict render targets, mod assets or recently rebound sheets here.
+    const sheets=new WeakMap(),pooled=new WeakMap();
+    let nextSweep=0;
+    function trimSheets(){
+      const now=performance.now();
+      if(now<nextSweep||gl.isContextLost())return;
+      nextSweep=now+500;
+      const list=r.texture.managedTextures,uid=r.CONTEXT_UID;
+      // The filter pool contains only returned scratch targets. Retire at
+      // most one backing per sweep, leaving the reusable Pixi object intact.
+      // Never touch a bound surface or a target owned by the game.
+      const pool=r.filter?.texturePool?.texturePool;
+      if(pool&&r.filter.defaultFilterStack?.length===1){
+        sweep:for(const bucket of Object.values(pool)){
+          if(!Array.isArray(bucket))continue;
+          for(const t of bucket){
+            const b=t?.baseTexture;
+            if(!(b instanceof PIXI.BaseRenderTexture)||!b.valid||b.destroyed||!b._glTextures?.[uid]||
+               b.realWidth*b.realHeight<1048576||t===r.renderTexture.current||t.filterFrame)continue;
+            const entry=pooled.get(b);
+            if(!entry||entry.touch!==b.touched){
+              pooled.set(b,{touch:b.touched,last:now,cooldown:entry?.cooldown||0});continue;
+            }
+            if(now-entry.last<10000||now<entry.cooldown||r.textureGC.count-b.touched<90)continue;
+            b.dispose();entry.cooldown=now+45000;
+            stats.poolBytes=(stats.poolBytes||0)+4*b.realWidth*b.realHeight;
+            break sweep;
+          }
+        }
+      }
+      let count=0;
+      for(let i=list.length-1;i>=0&&count<3;i--){
+        const b=list[i];
+        if(!b?.valid||b.framebuffer||b.destroyed||!b._glTextures?.[uid]||
+           b.realWidth*b.realHeight<1048576||!(b.resource?.source?.width>0)||
+           !/\/TextureAtlas\/(?:displacement|(?:models|mobile)\/models_[^/]+)_\d+\.webp(?:[?#]|$)/i.test(b.resource.src))continue;
+        let record=sheets.get(b);
+        if(!record){
+          record={touch:b.touched,last:now,cooldown:0};sheets.set(b,record);
+        }
+        if(record.touch!==b.touched){record.touch=b.touched;record.last=now;continue}
+        const age=b.resource.src.includes('/displacement_')?3500:15000;
+        if(now-record.last<age||now<record.cooldown||r.textureGC.count-b.touched<30)continue;
+        b.dispose();count++;record.cooldown=now+45000;
+        stats.coldBytes=(stats.coldBytes||0)+4*b.realWidth*b.realHeight;
+      }
+    }
     function damage(x,y,X,Y){
       x=Math.max(0,x);y=Math.max(0,y);X=Math.min(W,X);Y=Math.min(H,Y);
       if(X<=x||Y<=y||reason)return;
@@ -507,7 +583,20 @@
       }
     };
     system.render=function(o,opts){
-      if(opts?.renderTexture)return render.apply(this,arguments);
+      if(opts?.renderTexture){
+        // LoadSingleTextureAtlas discards these 100x100 previews. Keep the
+        // sheets in Assets and let Pixi upload each one on first real use.
+        const t=opts.renderTexture;
+        if(opts.blit===true&&opts.clear===true&&t.width===100&&t.height===100&&t.baseTexture?.resolution===1&&
+          o?.constructor===PIXI.Sprite&&!o.parent&&!o.filters?.length&&!o.children?.length&&
+          typeof KDLoadingFinishedSet!=='undefined'&&!KDLoadingFinishedSet&&
+          /\/TextureAtlas\/displacement_\d+\.webp(?:[?#]|$)/i.test(o.texture?.baseTexture?.resource?.src)){
+          stats.warmersSkipped++;
+          return;
+        }
+        return render.apply(this,arguments);
+      }
+      if(o===stage&&!stop&&KinkyDungeonState==='Game'&&!globalThis.KDRegionsOff)trimSheets();
       if(o!==stage||stop||opts?.clear===false||opts?.transform||opts?.skipUpdateTransform||
         !r.background.clearBeforeRender||stage.render!==hook||globalThis.KDRegionsOff||
         KinkyDungeonState!=='Game'||KinkyDungeonDrawState!=='Game'||!kdmapboard.visible||

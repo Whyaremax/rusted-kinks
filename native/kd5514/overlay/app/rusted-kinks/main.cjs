@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 'use strict';
-const {app,ipcMain,dialog,session}=require('electron');
-const {readFileSync}=require('node:fs');
+const {app,ipcMain,dialog,session,net}=require('electron');
+const {readFileSync,existsSync}=require('node:fs');
 const {createHash}=require('node:crypto');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
-const {defaults,preferences,page}=require('./options.cjs');
+const {defaults,preferences,page,validate}=require('./options.cjs');
+
 const root=app.getAppPath();
 const sha=file=>createHash('sha256').update(readFileSync(path.join(root,file))).digest('hex');
 const supported=new Set([
@@ -13,7 +14,9 @@ const supported=new Set([
  '9278bc3df9bce14dd8a7d23d1f57875a55f2455377409b88df84bdf6660291cc'
 ]);
 function install(){
- if(process.platform!=='win32'||process.arch!=='x64'||!supported.has(sha('out/main.js')))return;
+ if(process.platform!=='win32'||process.arch!=='x64')return;
+ const bundle=sha('out/main.js');
+ if(!supported.has(bundle))return;
  const prefs=preferences(app.getPath('userData'));
  const requested=prefs.read(),running={...requested};
  const html=readFileSync(path.join(root,'index.html'),'utf8');
@@ -38,6 +41,9 @@ function install(){
   app.commandLine.removeSwitch(name);
   app.commandLine.appendSwitch(name,value);
  }
+ const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
+ const assets=streaming?require('./archives.cjs'):null;
+ if(assets)assets.install(check);
  app.whenReady().then(()=>{
   const s=session.defaultSession;
   s.setPreloads([...s.getPreloads(),path.join(__dirname,'bridge.cjs')]);
@@ -45,7 +51,7 @@ function install(){
  ipcMain.on('rk-start',(e)=>{
   try{
    check(e);
-   e.returnValue={requested,running,info,page:page(html,running)};
+   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,info,page:assets&&running.renderer==='native'?assets.page(page(html,running)):page(html,running)};
   }catch(err){e.returnValue=null;console.error(err)}
  });
  ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(value)});
@@ -53,7 +59,7 @@ function install(){
   check(e);
   if(!dx||!(data instanceof Uint8Array)||!data.length||data.length>128*1024*1024)throw Error('Invalid graphics packet');
   try{
-   while(active&&dx(5).pending>=2)await new Promise(done=>setTimeout(done,2));
+   while(active&&dx(8)>=2)await new Promise(done=>setTimeout(done,2));
    check(e);
    return dx(1,Buffer.from(data.buffer,data.byteOffset,data.byteLength));
   }catch(err){if(active)fail(err);throw err}
@@ -71,13 +77,17 @@ function install(){
    active=true;
    if(running.renderer==='native'){
     try{
-     dx=require('./kd11.node');
+     dx=require('./kd11-aa.node');
      const scale=running.profile==='desktop'?2:1;
      const args=Buffer.alloc(24);
      win.getNativeWindowHandle().copy(args,0,0,8);
      args.writeUInt32LE(2000*scale,8);args.writeUInt32LE(1000*scale,12);
      args.writeUInt32LE(running.samples,16);args.writeUInt32LE(Number(running.portraits),20);
-     info=dx(0,args);
+     try{info=dx(0,args)}catch(err){
+      if(running.samples!==16)throw err;
+      if(running.samples===16)args.writeUInt32LE(4,16);
+      info=dx(0,args);
+     }
     }catch(err){
      closeNative();running.renderer='pixi';
      console.warn('Rusted Kinks is using Pixi for this session.',err);
@@ -93,7 +103,7 @@ function install(){
    const choice=dialog.showMessageBoxSync(win,{type:'question',title:'Rusted Kinks',
     message:'Reset graphics to PixiJS and Desktop on next launch?',buttons:['Cancel','Reset graphics'],
     cancelId:0,defaultId:0});
-   if(choice===1)prefs.save({...prefs.read(),renderer:'pixi',profile:'desktop'});
+   if(choice===1)prefs.save({...prefs.read(),renderer:'pixi',profile:'desktop',});
   });
   win.once('closed',()=>{active=false;closeNative()});
  });
