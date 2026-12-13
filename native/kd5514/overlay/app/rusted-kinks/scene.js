@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: MPL-2.0
+// Compatibility surface for the game's display objects. No Pixi runtime or WebGL context.
+(()=>{
+'use strict';
+
+const outputScale=kd11Output.mode==='desktop'?2:1;
+const diag=window.KDNative={errors:[],misses:[],filters:{},stats:{},skipped:0,stage:0,ms:0,bytes:0};
+diag.power=kd11Output.mode;
+const error=e=>{if(diag.errors.length<8)diag.errors.push(String(e?.stack||e).slice(0,750));};
+addEventListener('error',e=>error(e.error||e.message));addEventListener('unhandledrejection',e=>error(e.reason));
+const textures=Object.create(null),bases=Object.create(null),cache=new Map(),loads=new Map(),aliases=new Map();
+let uid=1,release=[],uploads=new Set(),active=new Set(),clock=0;
+// A frame-count timeout alone holds the loading screen for four minutes
+// at 15 FPS. Drop only GPU copies with a complete image still available.
+// Keep render targets, packed pages and dynamic canvases on their own paths.
+const coldImages=new WeakMap();
+let nextTrim=0;
+function trimImages(now){
+ if(now<nextTrim||typeof KinkyDungeonState==='undefined'||KinkyDungeonState!=='Game')return;
+ nextTrim=now+500;
+ for(const b of active){
+  if(b.framebuffer||b.destroyed||!b.sent||!b.valid||b.dirty||b.realWidth*b.realHeight<262144)continue;
+  const src=b.resource?.source;
+  if(!(src instanceof HTMLImageElement)||!src.complete||!src.naturalWidth||!src.naturalHeight)continue;
+  const prior=coldImages.get(b);
+  if(!prior||prior.frame!==b.used){
+   coldImages.set(b,{frame:b.used,time:now,cooldown:prior?.cooldown||0});continue;
+  }
+  const title=/\/(?:app\/Logo|Backgrounds\/(?:Logo|BrickWall))\.png$/i.test(b.resource.src);
+  if(now-prior.time<(title?3500:10000)||now<prior.cooldown||clock-b.used<45)continue;
+  b.dispose();prior.cooldown=now+60000;
+  diag.coldBytes=(diag.coldBytes||0)+4*b.realWidth*b.realHeight;
+  break;
+ }
+}
+const absolute=x=>new URL(x,document.baseURI).href;
+const color=x=>typeof x==='number'?x:parseInt(String(x||'0').replace('#',''),16)||0;
+const css=x=>'#'+(color(x)&0xffffff).toString(16).padStart(6,'0');
+class Point{
+ constructor(x=0,y=0){this.set(x,y)}
+ set(x=0,y=x){this.x=x;this.y=y;return this}
+ copyFrom(p){return this.set(p.x,p.y)}
+ clone(){return new Point(this.x,this.y)}
+}
+class Rectangle{
+ constructor(x=0,y=0,width=0,height=0){Object.assign(this,{x,y,width,height})}
+ clone(){return new Rectangle(this.x,this.y,this.width,this.height)}
+ intersects(b){return b.x<this.right&&b.y<this.bottom&&b.right>this.x&&b.bottom>this.y}
+ get right(){return this.x+this.width}get bottom(){return this.y+this.height}
+}
+class Matrix{
+ constructor(){this.set(1,0,0,1,0,0)}
+ set(a,b,c,d,tx,ty){this.a=a;this.b=b;this.c=c;this.d=d;this.tx=tx;this.ty=ty;return this}
+ apply(p,out=new Point()){return out.set(this.a*p.x+this.c*p.y+this.tx,this.b*p.x+this.d*p.y+this.ty)}
+}
+class BaseTexture{
+ static defaultOptions={scaleMode:1};
+ constructor(source,opts={}){
+  this.id=this.uid=uid++;this.resolution=opts.resolution||1;this.scaleMode=opts.scaleMode??BaseTexture.defaultOptions.scaleMode;
+  this.resource={source,src:source?.src||''};this.framebuffer=opts.target?{}:null;
+  this._glTextures={};this.textureCacheIds=[];this.setSize(opts.width??(source?.width||0)/this.resolution,opts.height??(source?.height||0)/this.resolution);
+ }
+ setSize(w,h){this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0}
+ update(){this.dirty=true;this.revision=(this.revision||0)+1}
+ dispose(){if(this.sent){release.push(this.id);active.delete(this);this.sent=false}}
+ destroy(){this.dispose();this.destroyed=true;this.valid=false;this.resource.source=null}
+}
+class Texture{
+ constructor(base,frame,orig,trim,rotate=0){
+  this.baseTexture=base;this.frame=frame||new Rectangle(0,0,base.width,base.height);
+  this.orig=orig||this.frame;this.trim=trim;this.rotate=rotate;this.textureCacheIds=[];
+  this.defaultAnchor=new Point();
+ }
+ get resolution(){return this.baseTexture.resolution}
+ get width(){return this.orig?.width||0}get height(){return this.orig?.height||0}get valid(){return this.baseTexture.valid&&!this.destroyed}
+ destroy(full){
+  this.slice?.baseTexture.destroy();if(full)this.baseTexture.destroy();
+  // KD checks texture.orig to distinguish an expired mask from a live one.
+  this.orig=this.trim=null;this.destroyed=true;
+ }
+ update(){this.baseTexture.update()}
+ static from(x,opts={}){
+  if(x instanceof Texture)return x;
+  if(x instanceof BaseTexture)return new Texture(x);
+  if(typeof x!=='string')return x?new Texture(new BaseTexture(x,opts)):Texture.EMPTY;
+  if(textures[x]&&!textures[x].destroyed)return textures[x];
+  const img=new Image(),base=new BaseTexture(img,opts),t=new Texture(base);
+  const url=aliases.get(x)||x;
+  t.ready=loadImage(img,url).then(()=>{
+   base.setSize(img.naturalWidth/base.resolution,img.naturalHeight/base.resolution);t.orig=t.frame=new Rectangle(0,0,base.width,base.height);return t;
+  }).catch(()=>{if(diag.misses.length<20)diag.misses.push(x.slice(-120));return t});
+  base.resource.src=img.src;cacheTexture(x,t);return t;
+ }
+ static async fromURL(x,opts){const t=Texture.from(x,opts);await t.ready;return t}
+}
+function cacheTexture(key,t){
+ textures[key]=t;cache.set(key,t);t.textureCacheIds.push(key);
+ if(t.baseTexture.resource.src)bases[t.baseTexture.resource.src]=t.baseTexture;
+}
+Texture.addToCache=(t,key)=>cacheTexture(key,t);
+class Spritesheet{
+ constructor(base,data){this.baseTexture=base;this.data=data;this.textures=Object.create(null);this.linkedSheets=[]}
+ async parse(){
+  const b=this.baseTexture,r=Number(this.data.meta?.scale)||1;
+  b.resolution=r;b.setSize(b.realWidth/r,b.realHeight/r);
+  const rect=f=>new Rectangle((f.x||0)/r,(f.y||0)/r,f.w/r,f.h/r);
+  for(const [key,f] of Object.entries(this.data.frames)){
+   const frame=rect(f.frame);
+   if(f.rotated)[frame.width,frame.height]=[frame.height,frame.width];
+   const t=new Texture(b,frame,rect(f.sourceSize||f.frame),f.trimmed?rect(f.spriteSourceSize):null,f.rotated?2:0);
+   this.textures[key]=t;cacheTexture(key,t);
+  }
+  return this.textures;
+ }
+}
+class RenderTexture extends Texture{
+ static create(opts={}){
+  // Pixi BaseRenderTexture falls back to a transparent 100px target for
+  // empty atlas frames. Some built-in displacement masks are 0 by 0.
+  return new RenderTexture(new BaseTexture(null,{...opts,target:true,width:opts.width||100,height:opts.height||100}));
+ }
+ resize(w,h){this.baseTexture.setSize(w,h);this.orig=this.frame=new Rectangle(0,0,w,h)}
+}
+function canvas(w,h){const c=document.createElement('canvas');c.width=w;c.height=h;return c}
+const dot=canvas(1,1),dc=dot.getContext('2d');dc.fillStyle='white';dc.fillRect(0,0,1,1);
+Texture.WHITE=Texture.from(dot);Texture.EMPTY=Texture.from(canvas(1,1));
+function loadImage(img,url){
+ return new Promise((resolve,reject)=>{
+  if(String(url).startsWith('rkasset:'))img.crossOrigin='anonymous';
+  img.onload=()=>resolve(img);img.onerror=()=>reject(Error('Could not load '+url));img.src=url;
+ });
+}
+async function atlas(url,scaleMode,linked=false){
+ const res=await fetch(url);if(!res.ok)throw Error('Missing atlas '+url);
+ const a=await res.json(),dir=absolute(url),img=new Image();const loading=loadImage(img,new URL(a.meta.image,dir).href);
+ const siblings=linked?[]:(a.meta.related_multi_packs||[]).map(n=>atlas(new URL(n,dir).href,scaleMode,true));
+ await loading;
+ const r=Number(a.meta.scale)||1,base=new BaseTexture(img,{resolution:r,scaleMode});
+ base.gameAtlas=r===1&&base.width===2048&&base.height===2048&&/\/TextureAtlas\/game_\d+\.(webp|png)$/i.test(img.src);
+ const sheet=new Spritesheet(base,a);await sheet.parse();
+ sheet.linkedSheets=await Promise.all(siblings);return sheet;
+}
+const Assets={cache,init:async()=>{},resolver:{add:(k,v)=>{const u=typeof v==='string'?v:v?.src;if(typeof u==='string')aliases.set(k,u)}},
+ async load(key){
+  if(loads.has(key))return loads.get(key);
+  const url=aliases.get(key)||key;
+  const task=/\.json(?:$|\?)/i.test(url)?atlas(url,BaseTexture.defaultOptions.scaleMode):Texture.fromURL(url);
+  loads.set(key,task);try{const value=await task;cache.set(key,value);return value}catch(e){loads.delete(key);console.warn("Atlas error "+key+" "+e.stack);throw e}
+ },
+ async unload(key){
+  const a=cache.get(key);loads.delete(key);cache.delete(key);
+  if(a?.textures)for(const sheet of [a,...a.linkedSheets]){
+   for(const [k,t] of Object.entries(sheet.textures))if(textures[k]===t){delete textures[k];cache.delete(k);t.destroy()}
+   delete bases[sheet.baseTexture.resource.src];sheet.baseTexture.destroy();
+  }
+ }
+};
+const identity=new Matrix();
+class Container{
+ constructor(){
+  this.children=[];this.parent=null;this.scale=new Point(1,1);this.position=new Point();this.pivot=new Point();this.skew=new Point();
+  this.visible=this.renderable=true;this.alpha=this.worldAlpha=1;this.rotation=this._z=0;this.tint=0xffffff;this.blendMode=0;
+  this.worldTransform=new Matrix();this.transform={worldTransform:this.worldTransform,position:this.position,scale:this.scale,pivot:this.pivot};
+ }
+ get x(){return this.position.x}set x(x){this.position.x=x}
+ get y(){return this.position.y}set y(y){this.position.y=y}
+ get angle(){return this.rotation*180/Math.PI}set angle(a){this.rotation=a*Math.PI/180}
+ get zIndex(){return this._z}set zIndex(z){if(this._z!==z){this._z=z;if(this.parent)this.parent.sortDirty=true}}
+ get mask(){return this._mask}set mask(m){if(this._mask)this._mask.isMask=false;this._mask=m;if(m)m.isMask=true}
+ setTransform(x=0,y=0,sx=1,sy=1,r=0,kx=0,ky=0,px=0,py=0){this.position.set(x,y);this.scale.set(sx,sy);this.rotation=r;this.skew.set(kx,ky);this.pivot.set(px,py);return this}
+ addChild(...items){for(const c of items){c.removeFromParent();c.parent=this;this.children.push(c);this.sortDirty=true}return items[0]}
+ addChildAt(c,i){c.removeFromParent();this.children.splice(i,0,c);c.parent=this;this.sortDirty=true;return c}
+ removeChild(...items){for(const c of items){const i=this.children.indexOf(c);if(i>=0){this.children.splice(i,1);c.parent=null}}return items[0]}
+ removeChildren(i=0,j=this.children.length){const a=this.children.splice(i,j-i);for(const c of a)c.parent=null;return a}
+ removeFromParent(){this.parent?.removeChild(this)}
+ sortChildren(){this.children.sort((a,b)=>a.zIndex-b.zIndex);this.sortDirty=false}
+ getGlobalPosition(out=new Point()){
+  let p=this.parent;const arr=[];while(p){arr.unshift(p);p=p.parent}
+  let m=identity;for(const a of arr)m=a.matrix(m);return m.apply(this.position,out);
+ }
+ getChildIndex(c){return this.children.indexOf(c)}
+ setChildIndex(c,i){this.addChildAt(c,i)}
+ getChildByName(k){return this.children.find(c=>c.name===k)}
+ destroy(o){this.removeFromParent();this.destroyed=true;for(const c of this.removeChildren())if(o===true||o?.children)c.destroy(o)}
+ matrix(p){
+  if(this.rotation===0&&!p.b&&!p.c){
+   const a=this.scale.x*p.a,d=this.scale.y*p.d;
+   return this.worldTransform.set(a,0,0,d,p.tx+p.a*this.x-a*this.pivot.x,p.ty+p.d*this.y-d*this.pivot.y);
+  }
+  const co=Math.cos(this.rotation),si=Math.sin(this.rotation);
+  const a=this.scale.x*(p.a*co+p.c*si),b=this.scale.x*(p.b*co+p.d*si);
+  const c=this.scale.y*(p.c*co-p.a*si),d=this.scale.y*(p.d*co-p.b*si);
+  return this.worldTransform.set(a,b,c,d,p.tx+p.a*this.x+p.c*this.y-a*this.pivot.x-c*this.pivot.y,p.ty+p.b*this.x+p.d*this.y-b*this.pivot.x-d*this.pivot.y);
+ }
+ getLocalBounds(){
+  let x=Infinity,y=Infinity,r=-Infinity,b=-Infinity;
+  for(const c of this.children)if(c.visible){x=Math.min(x,c.x);y=Math.min(y,c.y);r=Math.max(r,c.x+c.width);b=Math.max(b,c.y+c.height)}
+  return x===Infinity?new Rectangle():new Rectangle(x,y,r-x,b-y);
+ }
+ getBounds(){const b=this.getLocalBounds();return new Rectangle(this.x+b.x*this.scale.x,this.y+b.y*this.scale.y,b.width*this.scale.x,b.height*this.scale.y)}
+ get width(){return this.getLocalBounds().width*Math.abs(this.scale.x)}
+ set width(w){const n=this.getLocalBounds().width;if(n)this.scale.x=w/n}
+ get height(){return this.getLocalBounds().height*Math.abs(this.scale.y)}
+ set height(h){const n=this.getLocalBounds().height;if(n)this.scale.y=h/n}
+}
+class Sprite extends Container{
+ constructor(t=Texture.EMPTY){super();this.anchor=new Point();this.texture=t||Texture.EMPTY}
+ static from(t,o){return new Sprite(Texture.from(t,o))}
+ get texture(){return this._texture}set texture(t){this._texture=t||Texture.EMPTY}
+ getLocalBounds(){return new Rectangle(-this.anchor.x*this.texture.width,-this.anchor.y*this.texture.height,this.texture.width,this.texture.height)}
+ get width(){return Math.abs(this.scale.x)*this.texture.width}
+ set width(w){if(this.texture.width)this.scale.x=w/this.texture.width}
+ get height(){return Math.abs(this.scale.y)*this.texture.height}
+ set height(h){if(this.texture.height)this.scale.y=h/this.texture.height}
+}
+class SimplePlane extends Sprite{
+ constructor(t,n,m){
+  super(t);this.n=n;this.m=m;const data=new Float32Array(n*m*2);
+  for(let y=0,k=0;y<m;y++)for(let x=0;x<n;x++){data[k++]=t.width*x/(n-1);data[k++]=t.height*y/(m-1)}
+  const buffer={data,update(){}};this.geometry={buffers:[buffer],getBuffer:()=>buffer};this.material={texture:t};
+ }
+}
+
+class Graphics extends Container{
+ constructor(){super();this.clear()}
+ clear(){this.shapes=[];this.stroke=this.fill=null;this.bounds=null;return this}
+ beginFill(color=0,alpha=1){this.fill={color,alpha};return this}
+ endFill(){this.fill=null;return this}
+ lineStyle(width=0,color=0,alpha=1){this.stroke=typeof width==='object'?width:{width,color,alpha};return this}
+ rect(x,y,w,h,f,rot=0){
+  if(!f||!w||!h)return this;
+  // Fog of war is drawn one cell at a time. Adjacent axis-aligned opaque
+  // cells in a row have exactly the same exterior edges as a single fill.
+  const last=this.shapes[this.shapes.length-1],tint=f.color??0,alpha=f.alpha??1;
+  if(last&&rot===0&&last.rot===0&&alpha===1&&last.alpha===1&&last.tint===tint&&
+     last.y===y&&last.h===h&&last.w>0&&w>0&&last.x+last.w===x&&Number.isSafeInteger(x)&&
+     Number.isSafeInteger(w)&&Number.isSafeInteger(last.x))last.w+=w;
+  else this.shapes.push({x,y,w,h,tint,alpha,rot});
+  if(!this.bounds)this.bounds=new Rectangle(x,y,w,h);
+  else{const b=this.bounds,r=Math.max(x+w,b.right),bot=Math.max(y+h,b.bottom);
+   b.x=Math.min(x,b.x);b.y=Math.min(y,b.y);b.width=r-b.x;b.height=bot-b.y}
+  return this;
+ }
+ drawRect(x,y,w,h){
+  this.rect(x,y,w,h,this.fill);
+  const l=this.stroke?.width;if(l){this.rect(x,y,w,l,this.stroke);this.rect(x,y+h-l,w,l,this.stroke);this.rect(x,y+l,l,h-2*l,this.stroke);this.rect(x+w-l,y+l,l,h-2*l,this.stroke)}
+  return this;
+ }
+ drawRoundedRect(...a){return this.drawRect(...a)}
+ moveTo(x,y){this.sx=x;this.sy=y;return this}
+ lineTo(x,y){
+  const dx=x-this.sx,dy=y-this.sy,r=Math.atan2(dy,dx),w=this.stroke?.width||1;
+  this.rect(this.sx+w/2*Math.sin(r),this.sy-w/2*Math.cos(r),Math.hypot(dx,dy),w,this.stroke,r);
+  return this.moveTo(x,y);
+ }
+ arc(x,y,r,start,end,ccw=false){
+  if(ccw&&end>start)end-=Math.PI*2;if(!ccw&&end<start)end+=Math.PI*2;
+  for(let i=0;i<=48;i++){const a=start+(end-start)*i/48;this[i?'lineTo':'moveTo'](x+r*Math.cos(a),y+r*Math.sin(a))}
+  return this;
+ }
+ bezierCurveTo(x1,y1,x2,y2,x3,y3){
+  const x=this.sx,y=this.sy;
+  for(let i=1;i<=16;i++){const t=i/16,q=1-t;this.lineTo(q*q*q*x+3*q*q*t*x1+3*q*t*t*x2+t*t*t*x3,q*q*q*y+3*q*q*t*y1+3*q*t*t*y2+t*t*t*y3)}
+  return this;
+ }
+ drawEllipse(x,y,w,h){
+  if(this.fill){const n=Math.min(48,Math.ceil(h*2)),dy=2*h/n;
+   for(let i=0;i<n;i++){const d=w*Math.sqrt(1-((i+.5)*2/n-1)**2);this.rect(x-d,y-h+i*dy,d*2,dy,this.fill)}}
+  if(this.stroke)for(let i=0;i<=48;i++){const rad=i*Math.PI/24;this[i?'lineTo':'moveTo'](x+w*Math.cos(rad),y+h*Math.sin(rad))}
+  return this;
+ }
+ drawCircle(x,y,r){
+  if(this.fill){const size=Math.min(96,Math.ceil(r*2)),dy=2*r/size;
+   for(let i=0;i<size;i++){const h=dy*(i+.5)-r,w=Math.sqrt(Math.max(0,r*r-h*h));this.rect(x-w,y-r+i*dy,w*2,dy,this.fill)}}
+  if(this.stroke)this.arc(x,y,r,0,Math.PI*2);
+  return this;
+ }
+ getLocalBounds(){return this.bounds||super.getLocalBounds()}
+}
+const measure=canvas(1,1).getContext('2d');
+class TextStyle{constructor(v){Object.assign(this,v)}}
+function metrics(value,s){
+ const size=parseFloat(s.fontSize)||20,font=(s.fontWeight||'normal')+' '+size+'px '+(s.fontFamily||'Arial');
+ measure.font=font;
+ const lines=[];
+ for(const line of String(value).split('\n')){
+  if(!s.wordWrap||!s.wordWrapWidth){lines.push(line);continue}
+  let current='';
+  for(const word of line.split(s.breakWords?'':/(\s+)/)){
+   if(current&&measure.measureText(current+word).width>s.wordWrapWidth){lines.push(current.trimEnd());current=word.trimStart()}
+   else current+=word;
+  }
+  lines.push(current);
+ }
+ const widths=lines.map(v=>measure.measureText(v).width),lh=s.lineHeight||Math.ceil(size*1.16),pad=s.strokeThickness||0;
+ return {width:Math.max(1,Math.ceil(Math.max(0,...widths)+pad)),height:Math.ceil(lh*lines.length+pad),font,lines,lineHeight:lh,lineWidths:widths};
+}
+class Text extends Sprite{
+ constructor(text,style={}){super();this.style=style;this.text=text}
+ set text(v){
+  if(this.value===v)return;
+  this.value=v;const s=this.style,b=metrics(v,s),scale=2;
+  const c=canvas(Math.min(8192,b.width*scale),Math.min(4096,b.height*scale)),g=c.getContext('2d',{willReadFrequently:true});
+  g.scale(scale,scale);g.font=b.font;g.textBaseline='middle';g.fillStyle=css(s.fill??0);g.strokeStyle=css(s.stroke);g.lineJoin='round';g.lineWidth=s.strokeThickness||1;
+  for(let i=0;i<b.lines.length;i++){
+   const x=s.align==='center'?(b.width-b.lineWidths[i])/2:s.align==='right'?b.width-b.lineWidths[i]-(s.strokeThickness||0)/2:(s.strokeThickness||0)/2;
+   const y=(b.height-b.lines.length*b.lineHeight)/2+(i+.5)*b.lineHeight;
+   if(s.strokeThickness)g.strokeText(b.lines[i],x,y);g.fillText(b.lines[i],x,y);
+  }
+  if(this.texture!==Texture.EMPTY)this.texture.destroy(true);
+  this.texture=Texture.from(c,{resolution:scale,scaleMode:1});
+ }
+ get text(){return this.value}
+ destroy(o){if(!this.destroyed)this.texture.destroy(true);super.destroy(o)}
+}
+class Filter{
+ constructor(vertex,fragment,uniforms={}){this.vertex=vertex;this.fragment=fragment;this.uniforms=uniforms;this.uniformGroup={uniforms};this.enabled=true;this.padding=0}
+ destroy(){this.destroyed=true}
+}
+class OutlineFilter extends Filter{constructor(thickness,color,quality,alpha){super();Object.assign(this,{thickness,color,quality,alpha})}}
+class AdjustmentFilter extends Filter{constructor(opts){super();Object.assign(this,opts)}}
+const baseFX={hue:0,sat:1,bright:1,contrast:1,gamma:1,r:1,g:1,b:1,alpha:1};
+function effects(list,parent){
+ if(!list?.length)return parent;
+ const fx={...parent};
+ for(const f of list){
+  if(!f||f.enabled===false)continue;
+  const name=f.constructor.name;
+  diag.filters[name]=(diag.filters[name]||0)+1;
+  if(name==='HSLFilter'){
+   fx.hue+=f.uniforms.uHue||0;fx.sat*=f.saturation>0?1/(1.001-f.saturation):1+(f.saturation||0);fx.bright*=f.lightness??1;fx.contrast*=f.contrast??1;fx.alpha*=f.alpha??1;
+  }else if(name==='AdjustmentFilter'){
+   fx.sat*=f.saturation??1;fx.bright*=f.brightness??1;fx.contrast*=f.contrast??1;fx.gamma*=f.gamma??1;
+   fx.r*=f.red??1;fx.g*=f.green??1;fx.b*=f.blue??1;fx.alpha*=f.alpha??1;
+  }else if(f.uniforms?.gamma)fx.gamma*=f.uniforms.gamma[0]||1;
+ }
+ return fx;
+}
+// A stream contains target binds, compact instanced quads, releases and a final present.
+// Upload buffers are sent separately and in order before a frame referencing them.
+let stream=new Float32Array(65536),pos=0;
+function reserve(n){if(pos+n>stream.length){const s=new Float32Array(stream.length*2);s.set(stream);stream=s}}
+function bind(b,w,h,clear){
+ reserve(7);stream[pos++]=3;stream[pos++]=b?.id||0;stream[pos++]=w;stream[pos++]=h;
+ stream[pos++]=b?.realWidth||0;stream[pos++]=b?.realHeight||0;stream[pos++]=+clear;
+ if(b){dirty.add(b.id);b.sent=true;active.add(b);b.used=clock}
+}
+function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotate=0,corners=null,atlasTexture=null){
+ if(!b.valid||!w||!h||alpha<=0)return;
+ let ax=m.a*x+m.c*y+m.tx,ay=m.b*x+m.d*y+m.ty;
+ let bx=m.a*w,by=m.b*w,cx=m.c*h,cy=m.d*h;
+ if(rot){
+  const co=Math.cos(rot),si=Math.sin(rot);
+  bx=(m.a*co+m.c*si)*w;by=(m.b*co+m.d*si)*w;cx=(m.c*co-m.a*si)*h;cy=(m.d*co-m.b*si)*h;
+ }
+ if(corners){
+  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+  for(let j=0;j<8;j+=2){
+   const x=corners[j]*m.a+corners[j+1]*m.c+m.tx,y=corners[j]*m.b+corners[j+1]*m.d+m.ty;
+   left=Math.min(left,x);top=Math.min(top,y);right=Math.max(right,x);bottom=Math.max(bottom,y);
+  }
+  if(right<=clip[0]||bottom<=clip[1]||left>=clip[2]||top>=clip[3])return;
+ }
+ if(!corners&&(ax+Math.max(0,bx)+Math.max(0,cx)<=clip[0]||ay+Math.max(0,by)+Math.max(0,cy)<=clip[1]||
+  ax+Math.min(0,bx)+Math.min(0,cx)>=clip[2]||ay+Math.min(0,by)+Math.min(0,cy)>=clip[3]))return;
+ if(b.framebuffer&&!b.sent)return;
+ const part=atlasTexture&&packedFrame(atlasTexture,b,bx,by,cx,cy);
+ if(part){part.page.used=clock;rotate=part.offset}
+ else{b.used=clock;if(!b.framebuffer&&(!b.sent||b.dirty))uploads.add(b)}
+ reserve(34);const t=stream;let i=pos;
+ t[i++]=4;t[i++]=part?part.id:b.id;t[i++]=(o.blendMode||0)&3;t[i++]=b.scaleMode?1:0;t[i++]=light;t[i++]=fog;
+ if(corners){
+  for(let j=0;j<8;j+=2){
+   t[i++]=corners[j]*m.a+corners[j+1]*m.c+m.tx;
+   t[i++]=corners[j]*m.b+corners[j+1]*m.d+m.ty;
+  }
+ }else{
+  t[i++]=ax;t[i++]=ay;t[i++]=ax+bx;t[i++]=ay+by;t[i++]=ax+cx;t[i++]=ay+cy;t[i++]=ax+bx+cx;t[i++]=ay+by+cy;
+ }
+ t[i++]=u;t[i++]=v;t[i++]=U;t[i++]=V;
+ const rgb=color(tint??0xffffff),a=alpha*fx.alpha;
+ t[i++]=((rgb>>16)&255)/255*a*fx.r;t[i++]=((rgb>>8)&255)/255*a*fx.g;t[i++]=(rgb&255)/255*a*fx.b;t[i++]=a;
+ t[i++]=clip[0];t[i++]=clip[1];t[i++]=clip[2];t[i++]=clip[3];
+ t[i++]=b.framebuffer?0:1;t[i++]=light?1:0;t[i++]=fx.gamma;t[i++]=rotate;
+ t[i++]=fx.hue;t[i++]=fx.sat;t[i++]=fx.bright;t[i++]=fx.contrast;
+ for(let j=pos+6;j<i;j++)if(!Number.isFinite(t[j])){if(!diag.invalid)diag.invalid=[o.name,j-pos-6,String(t[j]),o.constructor.name];return}
+ pos=i;
+}
+// Pack small, visible game sprites into 1024px pages. Keep the public atlas
+// unchanged for effects, rotated frames, mod assets and arbitrary UV meshes.
+// The offset is two biased 12-bit integers in the otherwise unused rotation
+// field. Values 0..3 remain reserved for ordinary texture orientation.
+const pages=new Set();
+function allocateFrame(t,b,f,w,h,pad,left,top){
+ let page,row;
+ for(const p of pages){
+  row=p.rows.find(r=>r.x+w<=1024&&r.h>=h&&r.h<h*1.5);
+  if(row){page=p;break}
+ }
+ if(!row){
+  for(const p of pages)if(p.y+h<=1024){page=p;break}
+  if(!page){
+   page=new BaseTexture(null,{width:1024,height:1024});
+   page.rows=[];page.y=0;pages.add(page);
+  }
+  row={x:0,y:page.y,h};page.y+=h;page.rows.push(row);
+ }
+ const x=row.x,y=row.y;row.x+=w;
+ const dx=x-left,dy=y-top;
+ const part={page,x,y,pad,id:page.id,region:[left,top,w,h],resource:b.resource,
+  fx:f.x,fy:f.y,fw:f.width,fh:f.height,
+  realWidth:w,realHeight:h,offset:4+dx+2048+(dy+2048)*4096,revision:b.revision};
+ uploads.add(part);
+ return t.packed=part;
+}
+function packedFrame(t,b,bx,by,cx,cy){
+ const f=t.frame,a=t.packed;
+ // MSAA evaluates UVs at pixel centers that can lie outside the covered
+ // samples. Include that footprint when shrinking or rotating a sprite.
+ const det=Math.abs(bx*cy-by*cx);
+ if(!det)return null;
+ const pad=drawingTarget?1:Math.max(1,Math.ceil(Math.max((Math.abs(cx)+Math.abs(cy))*f.width,
+  (Math.abs(bx)+Math.abs(by))*f.height)*.51/(det*outputScale)));
+ if(a&&!a.page.destroyed&&a.resource===b.resource&&a.pad>=pad&&
+    a.fx===f.x&&a.fy===f.y&&a.fw===f.width&&a.fh===f.height){
+  if(a.revision!==b.revision){a.revision=b.revision;uploads.add(a)}
+  return a;
+ }
+ if(f.width<=0||f.height<=0||f.x<0||f.y<0||f.right>2048||f.bottom>2048||
+    !Number.isInteger(f.width)||!Number.isInteger(f.height)||!Number.isInteger(f.x)||!Number.isInteger(f.y))return null;
+ // At a sheet boundary the original sampler clamps to the last texel.
+ // The shader clamps in sheet space, so an outside gutter is unnecessary.
+ const left=Math.max(0,f.x-pad),top=Math.max(0,f.y-pad);
+ const w=Math.min(2048,f.right+pad)-left,h=Math.min(2048,f.bottom+pad)-top;
+ if(w>1024||h>1024)return null;
+ return allocateFrame(t,b,f,w,h,pad,left,top);
+}
+// Character sheets have different scale factors and mask sampling rules.
+function sampled(t){
+ if(!t?.valid||t.rotate||t.baseTexture.framebuffer||t.baseTexture.gameAtlas)return t;
+ const b=t.baseTexture,f=t.frame,r=b.resolution;
+ if(t.slice)return t.slice;
+ if(f.width*f.height*2>b.width*b.height||!b.resource.src.includes('/TextureAtlas/')||b.resource.src.includes('/game_'))return t;
+ const sub=new BaseTexture(b.resource.source,{width:f.width,height:f.height,resolution:r,scaleMode:b.scaleMode});
+ sub.region=[Math.round(f.x*r),Math.round(f.y*r),sub.realWidth,sub.realHeight];
+ return t.slice=new Texture(sub,null,t.orig,t.trim,0);
+}
+// Convert screen positions to the atlas UV of each transformed portrait mask.
+function layerMasks(o,m,p,t){
+ let n=0;
+ for(const f of o.filters||[]){
+  const s=f?.maskSprite,kind=f?.constructor.name;
+  if(!s||n===4||f.enabled===false||s.destroyed||!s.texture?.valid||
+     !['EraseFilter','DisplaceFilter'].includes(kind))continue;
+  const q=s.matrix(p),u=sampled(s.texture),b=u.baseTexture,g=u.frame,z=u.trim||u.orig;
+  const det=q.a*q.d-q.c*q.b;
+  // KD renders masks to private, premultiplied textures. Reuse them
+  // directly, without asking the canvas uploader for a second copy.
+  if(!det||u.rotate||b===drawingTarget||b.framebuffer&&!b.sent)continue;
+  const a=q.d/det,c=-q.c/det,d=-q.b/det,e=q.a/det;
+  const x=(g.x+(s.anchor.x*u.width-(u.trim?.x||0)-q.tx*a-q.ty*c)*g.width/z.width)/b.width;
+  const y=(g.y+(s.anchor.y*u.height-(u.trim?.y||0)-q.tx*d-q.ty*e)*g.height/z.height)/b.height;
+  const inv=m.a*m.d-m.b*m.c;if(!inv)continue;
+  const sx=(f.scale?.x??0)/Math.hypot(q.a,q.b),sy=(f.scale?.y??0)/Math.hypot(q.c,q.d);
+  const values=[a*g.width/z.width/b.width,c*g.width/z.width/b.width,x,kind==='EraseFilter'?1:2,
+   d*g.height/z.height/b.height,e*g.height/z.height/b.height,y,b.framebuffer?1:0,
+   g.x/b.width,g.y/b.height,g.right/b.width,g.bottom/b.height,
+   (m.d*q.a-m.c*q.b)*sx/inv/t.baseTexture.width,(m.d*q.c-m.c*q.d)*sy/inv/t.baseTexture.width,
+   (m.a*q.b-m.b*q.a)*sx/inv/t.baseTexture.height,(m.a*q.d-m.b*q.c)*sy/inv/t.baseTexture.height];
+  if(!values.every(Number.isFinite))continue;
+  b.used=clock;if(!b.framebuffer&&(!b.sent||b.dirty))uploads.add(b);
+  if(b.framebuffer)diag.preparedMasks=(diag.preparedMasks||0)+1;
+  reserve(18);stream[pos++]=7;stream[pos++]=b.id;stream.set(values,pos);pos+=16;n++;
+ }
+ return n;
+}
+// Tag only the player's current flat submeshes. Preserve the game's hash and texture ownership.
+const flatTargets=new WeakMap();
+// Only the retained crop can contribute pixels. Keep separate old/new
+// bounds so rebuilding a smaller layer still clears its previous extent.
+let planeBoxes=new Map();
+function portraitLayer(rt,container){
+ if(rt.baseTexture.realWidth<512||rt.baseTexture.realHeight<512||
+    typeof KDCurrentModels==='undefined'||typeof KinkyDungeonPlayer==='undefined'||
+    typeof KDMAINPORTRAITID==='undefined'||KDSubmeshEditor||KDToggles.ModelMultisample)return;
+ const layers=KDCurrentModels.get(KinkyDungeonPlayer)?.Containers.get(KDMAINPORTRAITID)?.Submeshes;
+ if(!layers)return;
+ for(const [name,s] of layers){
+  if(s.rt!==rt||s.container!==container||s.matrix?.length!==8||KDSubmeshEditorBuffers.has(name))continue;
+  if(s.mesh?.constructor===SimplePlane&&s.mesh.texture===rt&&s.mesh.n===2&&s.mesh.m===2)return name;
+ }
+}
+// A new outfit or pose can rebuild the mesh while retaining its previous
+// render texture. Remember only the layer name, never the old display tree.
+function currentPlane(o,t){
+ const name=flatTargets.get(t.baseTexture);
+ if(name===undefined||KDSubmeshEditorBuffers.has(name)||KDRTActive.get(o)!==t)return false;
+ const c=KDCurrentModels.get(KinkyDungeonPlayer)?.Containers.get(KDMAINPORTRAITID);
+ const layer=c?.Submeshes.get(name);
+ return layer?.mesh===o&&layer.rt===t&&layer.matrix?.length===8&&o.parent===c.Mesh;
+}
+// Derive conservative bounds from the actual submitted geometry, including transformed corners.
+// DX11 offsets the viewport by integer texels so masks keep their original coordinate space.
+function compact(begin,base,layer){
+ const W=base.realWidth,H=base.realHeight,sx=W/base.width,sy=H/base.height;
+ let l=W,t=H,r=0,b=0;
+ for(let i=begin+7;i<pos;){
+  if(stream[i]===7){i+=18;continue}
+  if(stream[i]!==4||i+34>pos)return;
+  for(let k=i+6;k<i+14;k+=2){
+   const x=stream[k]*sx,y=stream[k+1]*sy;
+   l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y);
+  }
+  i+=34;
+ }
+ l=Math.max(0,16*Math.floor((l-12)/16));t=Math.max(0,16*Math.floor((t-12)/16));
+ r=Math.min(W,16*Math.ceil((r+12)/16));b=Math.min(H,16*Math.ceil((b+12)/16));
+ if(!(r>l&&b>t))return;
+ if((r-l)*(b-t)>.8*W*H){l=t=0;r=W;b=H}
+ reserve(5);stream.copyWithin(begin+11,begin+7,pos);pos+=4;
+ stream[begin]=8;stream.set([l,t,r-l,b-t],begin+7);
+ stream[pos++]=9;flatTargets.set(base,layer);
+ base.planeCrop=[l/W,t/H,r/W,b/H];
+ diag.layerUpdates=(diag.layerUpdates||0)+1;
+}
+let drawingTarget=false;
+function planeBox(t,i,crop){
+ const x=t[i+6],y=t[i+7],w=t[i+8]-x,h=t[i+11]-y;
+ const l=x+crop[0]*w,r=x+crop[2]*w,top=y+crop[1]*h,b=y+crop[3]*h;
+ return [Math.min(l,r)-1,Math.min(top,b)-1,Math.max(l,r)+1,Math.max(top,b)+1];
+}
+function drawSprite(o,m,a,clip,fx,p){
+ const t=sampled(o.texture);if(!t?.valid)return;
+ const b=t.baseTexture,f=t.frame,z=t.trim||t.orig;
+ const x=(t.trim?.x||0)-t.width*o.anchor.x,y=(t.trim?.y||0)-t.height*o.anchor.y;
+ if(o instanceof SimplePlane&&o.n>2){
+  const {n,m:rows}=o,buf=o.geometry.buffers[0].data,verts=new Float32Array(8);
+  for(let j=0;j<rows-1;j++)for(let i=0;i<n-1;i++){
+   const k=(j*n+i)*2;
+   for(let q=0;q<4;q++){const l=k+2*((q&1)+(q>>1)*n);verts[2*q]=buf[l];verts[2*q+1]=buf[l+1]}
+   quad(b,o,m,0,0,1,1,i/(n-1),j/(rows-1),(i+1)/(n-1),(j+1)/(rows-1),o.tint,a,clip,fx,0,0,0,0,verts);
+  }
+ }else{
+  const mark=pos;
+  if(drawingTarget&&o.filters?.length)layerMasks(o,m,p,t);
+  const after=pos;
+  const pack=b.gameAtlas&&!b.scaleMode&&!t.rotate&&!o.filters?.length&&b.width===2048&&b.height===2048;
+  quad(b,o,m,x,y,z.width,z.height,f.x/b.width,f.y/b.height,f.right/b.width,f.bottom/b.height,o.tint,a,clip,fx,0,0,0,t.rotate,null,pack?t:null);
+  if(pos===after)pos=mark;
+  else if(!drawingTarget&&b.framebuffer&&o.constructor===SimplePlane&&currentPlane(o,t)&&
+   o.n===2&&o.m===2&&!o.mask&&!o.filters?.length&&!o.children.length&&!o.blendMode&&
+   !m.b&&!m.c&&m.a!==0&&m.d!==0&&!t.rotate&&!t.trim&&!x&&!y&&a===1&&fx.alpha===1&&
+   !KDSubmeshEditor&&!KDToggles.ModelMultisample){
+   // Both audit paths sample the same physical texel. -2 bypasses tile removal.
+   stream[after+29]=-1;
+   if(b.planeCrop)planeBoxes.set(b.id,planeBox(stream,after,b.planeCrop));
+  }
+ }
+}
+function traverse(o,p,a,clip,fx,board){
+ if(!o||!o.visible||!o.renderable||o.isMask||o.destroyed||o.alpha<=0)return;
+ const m=o.matrix(p);a*=o.alpha;o.worldAlpha=a;
+ if(o.mask){
+  const v=o.mask,b=v.getLocalBounds(),t=v.matrix(v.parent?.worldTransform||identity);
+  const x=t.tx+b.x*t.a,y=t.ty+b.y*t.d;
+  clip=[Math.max(clip[0],x),Math.max(clip[1],y),Math.min(clip[2],x+b.width*t.a),Math.min(clip[3],y+b.height*t.d)];
+ }
+ if(board&&o===board.obj){
+  quad(board.b,o,identity,0,0,2000,1000,0,0,1,1,0xffffff,1,clip,board.fx,0,board.light,board.fog);return;
+ }
+ fx=effects(o===board?.skip?null:o.filters,fx);
+ if(o instanceof Sprite)drawSprite(o,m,a,clip,fx,p);
+ if(o.shapes)for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,r.x,r.y,r.w,r.h,0,0,1,1,r.tint,r.alpha*a,clip,fx,r.rot);
+ if(o.sortableChildren&&o.sortDirty)o.sortChildren();
+ for(const child of o.children)traverse(child,m,a,clip,fx,board);
+}
+
+let pending=0,delivery=Promise.resolve();
+const dirty=new Set();
+const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0};
+function same(start,prior){
+ if(!prior||prior.length!==pos-start)return false;
+ for(let i=0;i<prior.length;i++)if(prior[i]!==stream[start+i])return false;
+ return true;
+}
+function snapshot(start,end,prior){
+ const saved=prior?.length===end-start?prior:new Float32Array(end-start);
+ saved.set(stream.subarray(start,end));
+ return saved;
+}
+function depends(i){
+ return dirty.has(stream[i+1])||stream[i+4]&&dirty.has(stream[i+4])||stream[i+5]&&dirty.has(stream[i+5]);
+}
+function boardCache(begin,renderer){
+ const id=renderer.board.id;
+ // The lighting and portrait passes can run without changing map pixels.
+ // Only skip the map if its geometry and every input resource are stable.
+ if(!diag.forceFull&&same(begin,renderer.lastBoard)){
+  for(const b of uploads)dirty.add(b.id);
+  let changed=false;
+  if(dirty.size>1)for(let i=begin+7;i<pos;i+=34)if(depends(i)){changed=true;break}
+  if(!changed){pos=begin;dirty.delete(id);counts.map++;return}
+ }
+ // This private target is cleared to transparent and composited 1:1.
+ // Light and fog only modify its existing pixels. Track both the current
+ // and previous occupied bounds, including a guard for linear filtering.
+ let l=2000,t=1000,r=0,b=0;
+ for(let i=begin+7;i<pos;i+=34){
+  l=Math.min(l,stream[i+6],stream[i+8],stream[i+10],stream[i+12]);
+  t=Math.min(t,stream[i+7],stream[i+9],stream[i+11],stream[i+13]);
+  r=Math.max(r,stream[i+6],stream[i+8],stream[i+10],stream[i+12]);
+  b=Math.max(b,stream[i+7],stream[i+9],stream[i+11],stream[i+13]);
+ }
+ renderer.boardBox=[l-1,t-1,r+1,b+1];
+ renderer.lastBoard=snapshot(begin,pos,renderer.lastBoard);
+}
+function stageCache(start,renderer){
+ const first=start+7,last=renderer.last,end=pos,s=outputScale;
+ const boxes=[];
+ // Compute the union of the old and new locations without joining distant changes.
+ // Each rectangle is disjoint, so transparent foreground pixels blend just once.
+ let full=!last||diag.forceFull,changed=full;
+ const extent=(v,i)=>{
+  const map=v[i+1]===renderer.board.id?(v===last?renderer.lastBox:renderer.boardBox):
+    v[i+29]===-1&&(v===last?renderer.lastPlanes:planeBoxes)?.get(v[i+1]);
+  let l=Math.max(0,Math.floor(Math.max(v[i+22],map?map[0]:Math.min(v[i+6],v[i+8],v[i+10],v[i+12]))*s)-2);
+  let t=Math.max(0,Math.floor(Math.max(v[i+23],map?map[1]:Math.min(v[i+7],v[i+9],v[i+11],v[i+13]))*s)-2);
+  let r=Math.min(2000*s,Math.ceil(Math.min(v[i+24],map?map[2]:Math.max(v[i+6],v[i+8],v[i+10],v[i+12]))*s)+2);
+  let b=Math.min(1000*s,Math.ceil(Math.min(v[i+25],map?map[3]:Math.max(v[i+7],v[i+9],v[i+11],v[i+13]))*s)+2);
+  if(l>=r||t>=b)return;
+  for(let j=0;j<boxes.length;){
+   const q=boxes[j];
+   if(l>q[2]+8||t>q[3]+8||r<q[0]-8||b<q[1]-8){j++;continue}
+   l=Math.min(l,q[0]);t=Math.min(t,q[1]);r=Math.max(r,q[2]);b=Math.max(b,q[3]);
+   boxes.splice(j,1);j=0;
+  }
+  boxes.push([l,t,r,b]);
+  if(boxes.length>6||(r-l)*(b-t)>950000*s*s)full=true;
+ };
+ const match=(i,j)=>{
+  for(let k=0;k<34;k++)if(stream[i+k]!==last[j+k])return false;
+  if(dirty.size&&depends(i)){extent(stream,i);extent(last,j)}
+  return true;
+ };
+ if(!full&&last.length===end-first){
+  for(let i=first,j=0;!full&&i<end;i+=34,j+=34){
+   if(!match(i,j)){changed=true;extent(stream,i);extent(last,j)}
+  }
+ }else if(!full){
+  // Added and removed quads invalidate the unmatched middle of the list.
+  // Matching prefixes/suffixes still check changed texture dependencies.
+  changed=true;
+  let n=0,a=end-first,b=last.length;
+  while(!full&&n<a&&n<b&&match(first+n,n))n+=34;
+  while(!full&&n<a&&n<b&&match(first+a-34,b-34)){a-=34;b-=34}
+  for(let k=n;!full&&k<a;k+=34)extent(stream,first+k);
+  for(let k=n;!full&&k<b;k+=34)extent(last,k);
+ }
+ if(changed||full)renderer.last=snapshot(first,end,last);
+ renderer.lastBox=renderer.boardBox;dirty.clear();
+ const previous=renderer.lastPlanes;
+ renderer.lastPlanes=planeBoxes;
+ planeBoxes=previous||new Map();planeBoxes.clear();
+ if(full||boxes.reduce((area,[l,t,r,b])=>area+(r-l)*(b-t),0)>950000*s*s){
+  if(diag.forceFull)for(let i=first+29;i<end;i+=34)if(stream[i]===-1)stream[i]=-2;
+  counts.full++;return;
+ }
+ if(!boxes.length){pos=first;stream[start+6]=0;counts.reused++;return}
+ counts.partial++;pos=start;
+ if(boxes.length>1)counts.multiple++;
+ const v=renderer.last;
+ for(const [l,t,r,b] of boxes){
+  bind(null,2000,1000,2);reserve(4);
+  stream[pos++]=l;stream[pos++]=t;stream[pos++]=r;stream[pos++]=b;
+  for(let i=0;i<v.length;i+=34){
+   if(Math.max(v[i+6],v[i+8],v[i+10],v[i+12])*s<=l||Math.min(v[i+6],v[i+8],v[i+10],v[i+12])*s>=r||
+      Math.max(v[i+7],v[i+9],v[i+11],v[i+13])*s<=t||Math.min(v[i+7],v[i+9],v[i+11],v[i+13])*s>=b)continue;
+   const box=v[i+29]===-1&&renderer.lastPlanes.get(v[i+1]);
+   if(box&&(box[2]*s<=l||box[0]*s>=r||box[3]*s<=t||box[1]*s>=b))continue;
+   reserve(34);for(let k=0;k<34;k++)stream[pos++]=v[i+k];
+  }
+ }
+}
+// Keep fixed-length records while comparing the scene. Before crossing the
+// Electron bridge, omit fields implied by ordinary axis-aligned sprites.
+// 11 carries a UV rectangle and orientation, 12 samples a whole texture.
+// Masks, warped geometry and custom shading keep their full records.
+function encode(){
+ const v=stream;
+ let i=0,out=0,w=0,h=0;
+ while(i<pos){
+  const op=v[i];
+  let n;
+  if(op===4){
+   if(!v[i+4]&&!v[i+5]&&v[i+6]===v[i+10]&&v[i+7]===v[i+9]&&
+      v[i+8]===v[i+12]&&v[i+11]===v[i+13]&&
+      v[i+22]===0&&v[i+23]===0&&v[i+24]===w&&v[i+25]===h&&
+      !v[i+27]&&v[i+28]===1&&v[i+29]>=0&&!v[i+30]&&
+      v[i+31]===1&&v[i+32]===1&&v[i+33]===1){
+    const whole=!v[i+14]&&!v[i+15]&&v[i+16]===1&&v[i+17]===1&&!v[i+29];
+    v[out++]=whole?12:11;v[out++]=v[i+1];v[out++]=v[i+2]+4*v[i+3]+8*v[i+26];
+    v[out++]=v[i+6];v[out++]=v[i+7];v[out++]=v[i+12];v[out++]=v[i+13];
+    if(!whole){v[out++]=v[i+14];v[out++]=v[i+15];v[out++]=v[i+16];v[out++]=v[i+17];v[out++]=v[i+29]}
+    v[out++]=v[i+18];v[out++]=v[i+19];v[out++]=v[i+20];v[out++]=v[i+21];
+    i+=34;continue;
+   }
+   n=34;
+  }else if(op===3||op===8){
+   w=v[i+2];h=v[i+3];n=op===8||v[i+6]===2?11:7;
+  }else if(op===7)n=18;
+  else if(op===2)n=2;
+  else if(op===9||op===6)n=1;
+  else throw Error('Unexpected scene opcode '+op);
+  if(i!==out)v.copyWithin(out,i,i+n);
+  out+=n;i+=n;
+ }
+ return new Uint8Array(v.buffer.slice(0,out*4));
+}
+function pixels(b){
+ const s=b.resource.source,w=b.realWidth,h=b.realHeight;
+ if(!s&&b.destroyed)return new Uint8Array(new Float32Array([1,b.id,1,1,0]).buffer);
+ if(!s)throw Error("Missing source for texture "+b.id);
+ const c=s instanceof HTMLCanvasElement&&s.width===w&&s.height===h?s:canvas(w,h);
+ const g=c.getContext('2d',{willReadFrequently:true});
+ if(b.region)g.drawImage(s,...b.region,0,0,w,h);
+ else if(c!==s)g.drawImage(s,0,0,w,h);
+ const header=b.page?[10,b.id,b.x,b.y,w,h]:[1,b.id,w,h];
+ const bytes=new Uint8Array(header.length*4+4*w*h);
+ new Float32Array(bytes.buffer,0,header.length).set(header);
+ bytes.set(g.getImageData(0,0,w,h).data,header.length*4);
+ if(c!==s)c.width=c.height=0;
+ return bytes;
+}
+async function send(queue,bytes){
+ try{
+  let pack=[],length=0;
+  const flush=async()=>{if(!length)return;const data=pack.length===1?pack[0]:new Uint8Array(length);
+   if(pack.length>1){let offset=0;for(const p of pack){data.set(p,offset);offset+=p.length}}
+   diag.bytes+=length;pack=[];length=0;await kd11Output.packet(data)};
+  for(const b of queue){const data=pixels(b);pack.push(data);length+=data.length;if(length>=4194304)await flush()}
+  if(length&&length+bytes.length<8388608){const merged=new Uint8Array(length+bytes.length);let offset=0;
+   for(const p of pack){merged.set(p,offset);offset+=p.length}merged.set(bytes,length);bytes=merged;
+  }else await flush();
+  diag.bytes+=bytes.length;diag.stats=await kd11Output.packet(bytes);
+ }catch(e){error(e);diag.fatal=true}
+ finally{pending--}
+}
+let lastBounds='';
+function bounds(view){
+ const d=devicePixelRatio,r=view.getBoundingClientRect(),a=[r.x*d,r.y*d,r.width*d,r.height*d];
+ // A child HWND sits above Chromium even when the DOM backdrop has a high
+ // z-index. Cut out the whole report, including its dimmed background.
+ if(document.getElementById('kinky-dungeon-crash-report'))a.push(0,0,Math.ceil(a[2]),Math.ceil(a[3]));
+ else for(const el of document.querySelectorAll('input, textarea, select, button, dialog[open], .custom-select, .kd-hybrid-compatibility-dialog, #kt-connection-dialog, #kt-host-dialog, #kt-panel, [role=dialog]')){
+  const b=el.getBoundingClientRect();
+  if(b.width&&b.height&&getComputedStyle(el).visibility!=='hidden')a.push((b.left-r.x)*d,(b.top-r.y)*d,(b.right-r.x)*d,(b.bottom-r.y)*d);
+ }
+ const key=a.join(',');if(key!==lastBounds){lastBounds=key;kd11Output.bounds(a.map(Math.round))}
+}
+class Renderer{
+ constructor(view,opts){
+  // Crashes can stop the frame loop. KD appends the report to body and
+  // removes it directly, so its visibility must not depend on another draw.
+  if(typeof MutationObserver==='function'&&document.body){
+   const changed=nodes=>Array.prototype.some.call(nodes,n=>n.id==='kinky-dungeon-crash-report');
+   this.modalObserver=new MutationObserver(records=>{
+    if(records.some(r=>changed(r.addedNodes)||changed(r.removedNodes)))bounds(view);
+   });
+   this.modalObserver.observe(document.body,{childList:true});
+  }
+  this.view=view;this.resolution=opts.resolution;this.screen=new Rectangle(0,0,2000,1000);
+  this.extract={canvas:t=>t.baseTexture.resource.source,pixels:t=>{const c=this.extract.canvas(t);return c.getContext('2d').getImageData(0,0,c.width,c.height).data}};
+  this.gl={canvas:view};this.context={};this.resize(opts.width,opts.height);
+  this.renderTexture={bind:t=>this.bound=t,clear:()=>{if(this.bound)this.bound.valid&&bind(this.bound.baseTexture,this.bound.width,this.bound.height,true)}};
+  this.board=new BaseTexture(null,{target:true,width:2000,height:1000,resolution:outputScale});
+ }
+ generateTexture(o,opts={}){
+  const r=opts.region||o.getLocalBounds(),res=opts.resolution||1;
+  const t=o.texture,b=t?.baseTexture;
+  if(b?.resource.source&&b.valid){
+   // Synchronous texture extraction used by mod asset builders at load time.
+   const c=canvas(Math.max(1,r.width*res),Math.max(1,r.height*res)),g=c.getContext('2d',{willReadFrequently:true}),f=t.frame,z=t.trim||t.orig;
+   const fx=effects(o.filters,baseFX);
+   g.scale(res,res);g.filter='saturate('+fx.sat+') brightness('+fx.bright+') contrast('+fx.contrast+')';
+   g.drawImage(b.resource.source,f.x*b.resolution,f.y*b.resolution,f.width*b.resolution,f.height*b.resolution,(t.trim?.x||0)-r.x,(t.trim?.y||0)-r.y,z.width,z.height);
+   if(fx.r!==1||fx.g!==1||fx.b!==1){const p=g.getImageData(0,0,c.width,c.height);for(let i=0;i<p.data.length;i+=4){p.data[i]*=fx.r;p.data[i+1]*=fx.g;p.data[i+2]*=fx.b}g.putImageData(p,0,0)}
+   return Texture.from(c,{resolution:res});
+  }
+  const rt=RenderTexture.create({width:Math.max(1,r.width),height:Math.max(1,r.height),resolution:res});this.render(o,{renderTexture:rt});return rt;
+ }
+ resize(w,h){this.view.width=w*this.resolution;this.view.height=h*this.resolution}
+ render(o,{renderTexture:rt,clear=true}={}){
+  if(diag.fatal)return;
+  const start=performance.now();
+  if(rt){
+   if(!rt.valid||!(rt.width>0&&rt.height>0)){diag.emptyTargets=(diag.emptyTargets||0)+1;return}
+   // The atlas warmer immediately discards these temporary 100x100 targets.
+   if(rt.width===100&&rt.height===100&&o instanceof Sprite&&!o.parent&&o.texture?.textureCacheIds.length&&typeof KDLoadingFinishedSet!=='undefined'&&!KDLoadingFinishedSet)return;
+   const begin=pos,layer=clear?portraitLayer(rt,o):undefined;
+   if(flatTargets.delete(rt.baseTexture))rt.baseTexture.planeCrop=null;
+   bind(rt.baseTexture,rt.width,rt.height,clear);
+   drawingTarget=rt.baseTexture;
+   try{traverse(o,identity,1,[0,0,rt.width,rt.height],baseFX,null)}finally{drawingTarget=false}
+   if(layer!==undefined)compact(begin,rt.baseTexture,layer);
+  }else{
+   if(pending>=2){diag.skipped++;return}
+   clock++;
+   const clip=[0,0,2000,1000];
+   let pass=null;
+   if(typeof kdmapboard!=='undefined'&&kdmapboard.parent&&kdmapboard.visible&&kdmapboard.filters?.length){
+    const maps=kdmapboard.filters.map(f=>f.uniforms?.lightmap?.baseTexture).filter(b=>b?.sent);
+    pass={obj:kdmapboard,b:this.board,fx:effects(kdmapboard.filters,baseFX),light:maps[0]?.id||0,fog:maps[1]?.id||0};
+    const begin=pos;
+    bind(this.board,2000,1000,true);
+    const chain=[];for(let p=kdmapboard.parent;p;p=p.parent)chain.unshift(p);
+    let parent=identity;for(const p of chain)parent=p.matrix(parent);
+    traverse(kdmapboard,parent,1,clip,baseFX,{skip:kdmapboard});
+    boardCache(begin,this);
+   }
+   const startScreen=pos;
+   bind(null,2000,1000,true);traverse(o,identity,1,clip,baseFX,pass);
+   for(const b of uploads)dirty.add(b.id);
+   stageCache(startScreen,this);
+   if(clock%12===1)bounds(this.view);
+   trimImages(start);
+   if(clock%180===0)for(const b of active)if(!b.framebuffer&&clock-b.used>3600){
+    if(pages.delete(b))b.destroy();else b.dispose();
+   }
+   for(const id of release){reserve(2);stream[pos++]=2;stream[pos++]=id}
+   release=[];
+   const queue=Array.from(uploads);uploads.clear();
+   for(const entry of queue){const b=entry.page||entry;b.sent=true;b.dirty=false;active.add(b)}
+   reserve(1);stream[pos++]=6;
+   const bytes=encode();pos=0;
+   pending++;diag.stage++;delivery=delivery.then(()=>send(queue,bytes));
+  }
+  diag.ms+=performance.now()-start;
+ }
+}
+class Ticker{
+ constructor(){this.tasks=[];this.FPS=60;this.started=true;this.maxFPS=60}
+ add(fn,context){this.tasks.push([fn,context]);return this}
+ remove(fn){this.tasks=this.tasks.filter(([f])=>f!==fn);return this}
+ start(){if(!this.started)this.last=undefined;this.started=true}stop(){this.started=false}
+ tick(t){
+  if(!this.started)return;
+  // Keep fractional refresh intervals (e.g. 60 Hz on a 144 Hz display).
+  // After a stall or rate change start a fresh schedule without catch-up ticks.
+  const interval=this.maxFPS>0?1000/this.maxFPS:0;
+  if(interval&&this.last!==undefined&&this.interval===interval){
+   if(t<this.due-.5)return;
+   this.due=(t-this.due>=interval? t:this.due)+interval;
+  }else this.due=t+interval;
+  this.interval=interval;
+  this.deltaMS=t-(this.last??t-16.67);this.last=t;this.FPS=1000/this.deltaMS;
+  for(const [fn,context] of this.tasks)fn.call(context,this.deltaMS*.06);
+  // Power management can change the cap *inside* the shared update. Use
+  // this frame as the origin, just as the following display tick does.
+  const next=this.maxFPS>0?1000/this.maxFPS:0;
+  if(this.started&&next!==interval){
+   this.interval=next;this.last=t;this.due=t+next;
+  }
+ }
+}
+Ticker.shared=new Ticker();
+class Application{
+ constructor(opts){
+  this.stage=new Container();this.view=document.createElement('canvas');this.renderer=new Renderer(this.view,opts);
+  this.ticker=new Ticker();this.ticker.add(this.render,this);
+  const tick=t=>{try{Ticker.shared.tick(t);this.ticker.tick(t)}catch(e){error(e)}};
+
+   const frame=t=>{requestAnimationFrame(frame);tick(t)};
+   requestAnimationFrame(frame);
+ }
+ render(){this.renderer.render(this.stage)}
+ start(){this.ticker.start()}stop(){this.ticker.stop()}
+}
+window.PIXI={VERSION:'KD11-0.1',Application,Spritesheet,Container,Point,Rectangle,Matrix,Graphics,Sprite,SimplePlane,Texture,RenderTexture,BaseTexture,
+ Text,TextStyle,TextMetrics:{measureText:metrics},Ticker,Filter,filters:{OutlineFilter,AdjustmentFilter},Assets,
+ Color:class{constructor(v){this.value=color(v)}toNumber(){return this.value}},
+ utils:{TextureCache:textures,BaseTextureCache:bases,string2hex:color,hex2string:css,isWebGLSupported:()=>false,isMobile:{any:false},
+ path:{toAbsolute:absolute,extname:k=>k.match(/\.[^.\/]+$/)?.[0]||''}},
+ settings:{ADAPTER:{fetch:(...a)=>fetch(...a)}},extensions:{add(){}},ExtensionType:{},LoaderParserPriority:{High:1},
+ BLEND_MODES:{NORMAL:0,ADD:1,MULTIPLY:2,SCREEN:3},SCALE_MODES:{NEAREST:0,LINEAR:1},MIPMAP_MODES:{ON:1},MSAA_QUALITY:{MEDIUM:4},
+ LINE_CAP:{ROUND:'round'},LINE_JOIN:{ROUND:'round'}};
+})();

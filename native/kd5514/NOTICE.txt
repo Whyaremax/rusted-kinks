@@ -1,0 +1,9 @@
+Rusted Kinks for KD 5.5.14, v0.1.7
+Copyright 2026 Rusted Kinks contributors. Independent community patch for Kinky Dungeon by Ada18980.
+
+The patch includes modified portions of Kinky Dungeon under the Mozilla Public License 2.0.
+The corresponding JavaScript is supplied in source form. The native module and files marked
+MPL-2.0 are covered by the same license. Other original Rusted Kinks code is MIT licensed.
+The matching source for kd11-aa.node and its build command are in the source
+directory beside this notice.
+Build.cmd produces kd11.node, which the packager names kd11-aa.node.

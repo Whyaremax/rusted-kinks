@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.6-rc.1 - KD 5.5.14
+
+- Updated for Kinky Dungeon 5.5.14 on Windows x64
+- Added native DX11. Still experimental. PixiJS is on by default since some mods use Pixi filters
+- Moved the graphics options to Mod Configuration > Rusted Kinks. Desktop, Laptop, Battery, 2x/4x MSAA and portrait AA. No more separate launchers. Changes apply on restart
+- Optimized map generation, enemy turns and character layers. The game can skip drawing parts of the screen that haven't changed
+- Tested on a clean build and with 24 mods
+
+## 0.1.5-rc.1 - KD 5.5.6
+
+- Support the exact official KD 5.5.6 desktop bundle and its active atlas layout.
+- Retain startup/mobile-atlas improvements and guarded nearby/jail-key adapters.
+- Hoist primitive path-cache key construction with the existing compatibility bypass.
+- Preserve official changed pathfinding/map-generation behavior.
+- Recognize and migrate the earlier 5.5.6 source patch with verified restoration.
+
 ## Unreleased
 
 - Consolidated the final accepted KD 5.4.92 source work as patch v6. The

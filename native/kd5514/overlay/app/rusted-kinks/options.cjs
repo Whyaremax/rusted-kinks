@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MPL-2.0
+'use strict';
+const fs=require('node:fs'),path=require('node:path');
+const choices={
+ renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16],
+ portraits:[true,false],turns:[true,false]
+};
+const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true};
+function validate(input){
+ const out={};
+ for(const [key,values] of Object.entries(choices)){
+  if(!values.includes(input?.[key]))throw Error('Invalid graphics option '+key);
+  out[key]=input[key];
+ }
+ return out;
+}
+function preferences(dir){
+ const file=path.join(dir,'rusted-kinks.graphics.json');
+ function read(){
+  try{return validate(JSON.parse(fs.readFileSync(file,'utf8')))}
+  catch{return {...defaults}}
+ }
+ function save(input){
+  const value=validate(input);
+  fs.mkdirSync(dir,{recursive:true});
+  const temp=file+'.'+process.pid+'.tmp';
+  fs.writeFileSync(temp,JSON.stringify(value)+'\n');
+  fs.renameSync(temp,file);
+  return value;
+ }
+ return {read,save};
+}
+function page(html,options){
+ const {renderer,profile,turns}=validate(options);
+ const native=renderer==='native';
+ const main='<script src="./out/main.js"></script>';
+ const pixi='<script src="Game/pixi.min.js"></script>';
+ const filters='<script src="Scripts/lib/pixi-filters.js"></script>';
+ if([main,pixi,filters].some(tag=>html.split(tag).length!==2))throw Error('Unsupported KD index');
+ // Preserve unrelated integrations, replacing only this project's previous graphics/turn scripts.
+ const base=html.replace(/<script src="\.\/(?:KD(?:Play|Regions)5514|kd5514-turns)\.js"[^>]*><\/script>/g,'');
+ const tag=(name,attrs='')=>'<script src="./rusted-kinks/'+name+'.js"'+attrs+'></script>';
+ return base.replace(pixi,native?tag('scene'):pixi).replace(filters,native?'':filters)
+   .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+
+    tag('power',' data-mode="'+profile+'"')+(native?'':tag('KDPlay5514'))+
+    tag('models')+(turns?tag('kd5514-turns'):'')+tag('settings'));
+}
+module.exports={choices,defaults,validate,preferences,page};
