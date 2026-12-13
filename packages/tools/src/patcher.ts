@@ -162,7 +162,10 @@ export async function install(options: InstallOptions): Promise<PatcherStatus> {
   const existing = await status(appRoot);
   if (existing.state === "installed" && existing.manifest !== null) {
     let installed = existing;
-    if (needsActiveSourceMigration(existing.manifest)) {
+    if (
+      options.sourceOptimizations !== false &&
+      needsActiveSourceMigration(existing.manifest)
+    ) {
       installed = await updateConfiguration(appRoot, {
         sourceOptimizations: true
       });

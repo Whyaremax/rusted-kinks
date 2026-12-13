@@ -339,6 +339,24 @@ describe("multi-file source transformations", () => {
     expect((await uninstall(fixture.appRoot)).state).toBe("not-installed");
   });
 
+  it("restores v6 directly when opting out during a v7 upgrade with custom filters", async () => {
+    const fixture = await createFixture();
+    fixturePatch.mode = "legacy";
+    await installFixture(fixture, "v6");
+    await writeFile(
+      join(fixture.appRoot, "Scripts", "lib", "pixi-filters.js"),
+      "custom filter\n"
+    );
+    fixturePatch.mode = "active";
+    const result = await installFixture(fixture, "v7", false);
+    expect(result.state).toBe("installed");
+    expect(result.manifest?.settings?.sourceOptimizations).toBe(false);
+    expect(await sourceTexts(fixture.appRoot)).toEqual({
+      main: "main official\n",
+      filter: "custom filter\n"
+    });
+  });
+
   it("migrates an installed v6 bundle from its verified backup into active v7", async () => {
     const fixture = await createFixture();
     fixturePatch.mode = "legacy";
@@ -545,14 +563,15 @@ describe("multi-file source transformations", () => {
 
 async function installFixture(
   fixture: Awaited<ReturnType<typeof createFixture>>,
-  toolVersion: string
+  toolVersion: string,
+  sourceOptimizations = true
 ) {
   return install({
     appRoot: fixture.appRoot,
     payloadRoot: fixture.payloadRoot,
     toolVersion,
     allowUnknownBundle: true,
-    sourceOptimizations: true
+    sourceOptimizations
   });
 }
 
