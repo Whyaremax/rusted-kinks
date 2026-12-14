@@ -3,6 +3,9 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const patch=require('./overlay/app/rusted-kinks/frame-patches.cjs');
+const {patchBundle}=require('./overlay/app/rusted-kinks/game-source.cjs');
+const save=require('./overlay/app/rusted-kinks/save-queue.cjs');
+const loader=require('./overlay/app/rusted-kinks/loader.cjs');
 const file=process.env.KD_GAME_JS||path.resolve(__dirname,'../../../../resources/app/out/main.js');
 const opt=fs.existsSync(file)?{}:{skip:'Set KD_GAME_JS to the KD 5.5.14 bundle'};
 const source=opt.skip?'':fs.readFileSync(file,'utf8'),patched=patch(source);
@@ -11,16 +14,43 @@ function part(s,name){
  assert.ok(start);
  return s.slice(start,s.indexOf('\n}',start)+2);
 }
+test('UTF-8 bundle matches sequential patches including autosaves inside DrawGame',opt,()=>{
+ const bytes=Buffer.from(source),saved=save(patched);
+ assert.ok(patchBundle(bytes,false).equals(Buffer.from(saved)));
+ if(source.includes('let modFiles = await API.getMods();'))
+  assert.ok(patchBundle(bytes,true).equals(Buffer.from(loader(saved))));
+ assert.ok(bytes.equals(Buffer.from(source)));
+});
 test('5.5.14 frame changes are line stable and skip changed implementations',opt,()=>{
  new vm.Script(patched);
  assert.equal(patched.split('\n').length,source.split('\n').length);
  assert.ok(patch(patched)===patched);
  for(const name of ['KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
-   'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList']){
+   'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList',
+   'DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){
   const fn=part(source,name);
   assert.ok(part(patched,name)!==fn,name);
   const changed='\n'+fn.replace('{','{ /* changed */');
   assert.ok(patch(changed)===changed);
+ }
+});
+test('primitive checks match KD on changed, missing, inherited and unique fields',opt,()=>{
+ for(const name of ['DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){
+  function compare(bundle){
+   const src=part(bundle,name).split('    if (!sprite || !same)')[0];
+   const cache=new Map(),sprites=new Map([[1,{}]]);
+   const check=vm.runInNewContext('('+src+'return same;})',{KDAllowText:true,kdprimitiveparams:cache});
+   return (old,current)=>{cache.set(1,old);return check(null,sprites,1,current)};
+  }
+  const vanilla=compare(source),fast=compare(patched);
+  assert.doesNotMatch(part(patched,name),/Object\.entries\(/);
+  for(const [old,current] of [
+   [{X:1},{X:'1'}],[{X:1},{X:2}],[{X:1,Y:2,unique:true},{X:3,Y:4,unique:true}],
+   [{Color:'red'},{}],[{},{Color:'red'}],[{Width:0},{Width:false}],
+   [Object.create({extra:1}),{}],[{},Object.create({extra:1})],
+   [Object.create(null),{}],[Object.defineProperty({},'hiddenKey',{value:1}),{}],
+   [{hasOwnProperty:1},{hasOwnProperty:2}],[{Text:'a'},{Text:'b'}]
+  ])assert.equal(fast(old,current),vanilla(old,current),name);
  }
 });
 test('loading overlay waits for either queue, exits on an empty frame',opt,()=>{

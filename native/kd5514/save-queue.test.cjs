@@ -5,6 +5,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const patch=require('./overlay/app/rusted-kinks/save-queue.cjs');
+const {patchBundle}=require('./overlay/app/rusted-kinks/game-source.cjs');
 
 const fixture=`
 let KDSaveQueue = [];
@@ -47,12 +48,16 @@ function setup(){
 test('preserve line numbers and require both ends of the 5.5.14 queue',()=>{
  for(const lineEnd of ['\n','\r\n']){
   const source=fixture.replaceAll('\n',lineEnd),out=patch(source);
+  const prefix='// 🗝️ 衣装'+lineEnd;
+  assert.ok(patchBundle(Buffer.from(prefix+source),false).equals(Buffer.from(prefix+out)));
   assert.equal(out.split(lineEnd).length,source.split(lineEnd).length);
   assert.equal(out.match(/RK5514SaveQueue\.enqueue\(/g)?.length,10);
   assert.equal(patch(out),out);
   for(const mismatch of ['let save = JSON.parse','let sd = JSON.stringify','    KinkyDungeonSaveGame();']){
    const other=source.replace(mismatch,'changed');
    assert.equal(patch(other),other);
+   const bytes=Buffer.from(other);
+   assert.equal(patchBundle(bytes,false),bytes);
   }
  }
 });

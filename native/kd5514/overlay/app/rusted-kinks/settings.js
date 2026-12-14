@@ -3,7 +3,7 @@
 (()=>{
  'use strict';
  const api=window.rustedGraphics;
- const active=api.running,settings={...api.requested};
+ const active={...api.running},settings={...api.requested};
  const tab='RustedKinksGraphics';
  const vulkan=api.nativeBackend==='vulkan';
  const renderers=vulkan?{pixi:'PixiJS',native:'Native Vulkan'}:
@@ -12,16 +12,37 @@
  let saving=false,failed=false;
  const enabled=()=>settings.renderer==='native';
  const pending=()=>Object.keys(settings).some(k=>settings[k]!==active[k]);
- const current=()=>renderers[active.renderer]+' / '+profiles[active.profile]+(!vulkan&&api.info?
-  ' / '+(api.info.grid===2?'16x hybrid':api.info.samples>1?api.info.samples+'x':'AA off'):'');
+ const caps=api.info;
+ const actual=caps?.grid>1?'ss'+caps.grid:(caps?.samples||1);
+ // A saved setting from a different GPU or the old hybrid mode can exceed
+ // this device's limit. Cycle from the mode that actually initialized.
+ const limited=caps?.maxSide&&actual!==active.samples;
+ if(limited)settings.samples=active.samples=actual;
+ const grid=v=>typeof v==='string'?Number(v.slice(2)):1;
+ const label=v=>grid(v)>1?grid(v)**2+'x SSAA':v>1?v+'x MSAA':'Off';
+ const width=profile=>profile==='desktop'?4000:2000;
+ const bytes=(v,profile)=>width(profile)**2*2*(grid(v)>1?grid(v)**2:v);
+ function modes(profile){
+  const list=[1];
+  if(!caps?.maxSide)return list;
+  for(const n of [2,4,8,16,32,64])
+   if((caps.msaaMask&n)&&bytes(n,profile)<=caps.aaBytes)list.push(n);
+  for(let n=2;n<=32&&n*width(profile)<=caps.maxSide&&bytes('ss'+n,profile)<=caps.aaBytes;n++)
+   list.push('ss'+n);
+  return list;
+ }
+ const msaa=()=>enabled()&&grid(settings.samples)===1&&settings.samples>1;
+ const current=()=>renderers[active.renderer]+' / '+profiles[active.profile]+
+  (caps?' / '+(actual===1?'AA off':label(actual)):'');
  function status(){
   if(failed)return 'Could not save. Try again.';
   if(saving)return 'Saving settings...';
   if(api.requested.renderer==='native'&&active.renderer==='pixi'&&enabled())
    return (vulkan?'Vulkan':'DX11')+' unavailable. Using PixiJS.';
   if(pending())return 'Saved. Restart KD to apply.';
-  if(!vulkan&&api.info&&((api.info.effectiveSamples??api.info.samples)!==active.samples||
-     active.samples>1&&active.portraits&&!api.info.portraitAA))return 'AA limited by device';
+  if(active.renderer==='native'&&active.bc7&&!caps?.bc7)return 'BC7 unavailable on this device';
+  if(caps&&(limited||
+     !vulkan&&msaa()&&active.portraits&&!caps.portraitAA))return 'AA limited by device';
   return 'Restart KD after changes';
  }
  function button(key,label,options,format,blocked=()=>false){
@@ -30,7 +51,13 @@
    block:()=>saving||blocked(),
    click:()=>{
     if(saving||blocked())return true;
-    const next={...settings,[key]:options[(options.indexOf(settings[key])+1)%options.length]};
+    const list=typeof options==='function'?options():options;
+    const next={...settings,[key]:list[(list.indexOf(settings[key])+1)%list.length]};
+    if(key==='profile'&&caps?.maxSide&&!modes(next.profile).includes(next.samples)){
+     const legal=modes(next.profile).filter(v=>grid(next.samples)>1?
+      grid(v)<=grid(next.samples)&&typeof v==='string':typeof v==='number'&&v<=next.samples);
+     next.samples=legal[legal.length-1]||1;
+    }
     saving=true;failed=false;
     api.save(next).then(saved=>Object.assign(settings,saved),()=>{failed=true}).finally(()=>{saving=false});
     return true;
@@ -39,14 +66,20 @@
  const graphics=[
   button('renderer','Renderer',Object.keys(renderers),v=>renderers[v])
  ];
- if(!vulkan)graphics.push(
-  button('samples','Anti-aliasing',[1,2,4,8,16],v=>enabled()?(v===1?'Off':v===16?'16x':v+'x MSAA'):'Native DX11 only',()=>!enabled()),
-  button('portraits','Portrait AA',[true,false],v=>enabled()&&settings.samples>1?(v?'On':'Off'):'Needs MSAA',()=>!enabled()||settings.samples===1)
- );
+ graphics.push(button('samples','Anti-aliasing',()=>modes(settings.profile),
+  v=>enabled()?label(v):'Native only',()=>!enabled()||!caps?.maxSide));
+ if(!vulkan)graphics.push(button('portraits','Portrait AA',[true,false],
+  v=>grid(settings.samples)>1?'Included':msaa()?(v?'On':'Off'):'Needs MSAA',()=>!msaa()));
+ const unsupported=()=>active.renderer==='native'&&!caps?.bc7Supported;
+ graphics.push(button('bc7','BC7 textures',[false,true],
+  v=>!enabled()?'Native only':v?'On':unsupported()?'Unavailable':'Off',
+  ()=>!enabled()||(!settings.bc7&&unsupported())));
  const performanceRows=[
   button('profile','Profile',Object.keys(profiles),v=>profiles[v]),
   button('turns','Turn optimizations',[true,false],v=>v?'On':'Off')
  ];
+ if(!vulkan)performanceRows.push(button('leanUI','Low memory UI',[true,false],
+  v=>enabled()?(v?'On':'Off'):'Native only',()=>!enabled()));
  KDModConfigs[tab]=graphics;
  let section='Graphics';
  const hybrid='KDHybrid',accent='#ffcb63';
@@ -89,23 +122,29 @@
   }
   if(selected==='Graphics'){
    help(0,!enabled()?'Uses PixiJS for mod compatibility':vulkan?'Requires X11 or XWayland':'Enables MSAA settings');
-   if(!vulkan){
-    help(1,!enabled()?'Switch to Native DX11 for MSAA':settings.samples===16?
-     '16x MSAA or 4x MSAA + 2x2 grid':'Smooths the edges of shapes');
-    help(2,'Smooths character layers');
-    if(enabled()&&settings.samples>1)
-     help(6,'AA buffer ~'+Math.round((settings.profile==='desktop'?8:2)*4000000*settings.samples/1048576)+' MiB');
-   }
+   const aa=settings.samples,n=grid(aa);
+   help(1,!enabled()?'Switch to native for AA':!caps?.maxSide?'Restart to detect GPU limits':
+    n>1?n+' x '+n+' grid, '+width(settings.profile)*n+' x '+width(settings.profile)*n/2:
+    'Cycles through MSAA then SSAA');
+   if(!vulkan)help(2,n>1?'SSAA covers the whole scene':'Smooths character layers');
+   const row=vulkan?2:3;
+   help(row,'with this setting you may have');
+   help(row+.5,'improved vram usage but in exchange,');
+   help(row+1,'image will be noisy');
+   if(enabled()&&aa!==1)
+    help(6,'AA buffer ~'+Math.round(bytes(aa,settings.profile)/1048576)+' MiB');
   }else{
    help(0,settings.profile==='desktop'?(enabled()?'4000 x 2000 game canvas':'Uses your game resolution'):'2000 x 1000 game canvas');
    help(1,'Reduces work between turns');
+   if(!vulkan)help(2,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
+   const row=vulkan?2:3;
    const rates={laptop:[60,30],battery:[30,15]}[settings.profile];
    if(rates){
-    DrawTextFitKD('Frame limits',1085,382,370,KDBaseWhite,undefined,27);
-    help(2,'Up to '+rates[0]+' FPS in play, '+rates[1]+' when idle');
-    DrawTextFitKD('Background limits',1085,462,370,KDBaseWhite,undefined,27);
-    help(3,'15 FPS unfocused, 10 when hidden');
-   }else help(2,'Laptop and Battery limit idle FPS');
+    DrawTextFitKD('Frame limits',1085,222+80*row,370,KDBaseWhite,undefined,27);
+    help(row,'Up to '+rates[0]+' FPS in play, '+rates[1]+' when idle');
+    DrawTextFitKD('Background limits',1085,302+80*row,370,KDBaseWhite,undefined,27);
+    help(row+1,'15 FPS unfocused, 10 when hidden');
+   }else help(row,'Laptop and Battery limit idle FPS');
   }
   DrawTextFitKD('Running  '+current(),1140,702,500,KDBaseWhite,undefined,26);
   DrawTextFitKD(status(),1140,782,500,KDBaseWhite,undefined,27);

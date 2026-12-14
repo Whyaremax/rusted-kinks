@@ -85,7 +85,23 @@ function models(s){
  .replace(/    \}\n\}$/,'    });\n}');
 }
 
+// Compare the same own enumerable keys without an array per key per draw.
+// Only text checks both directions and ignores movement of unique labels.
+function primitive(s){
+ return s.replace('for (let p of Object.entries(kdprimitiveparams.get(id))) {',
+   'const prior=kdprimitiveparams.get(id); for (const key in prior) { if (!Object.hasOwn(prior,key)) continue;')
+  .replace('for (let p of Object.entries(Params)) {',
+   'for (const key in Params) { if (!Object.hasOwn(Params,key)) continue;')
+  .replace('Params[p[0]] != p[1]', 'Params[key] != prior[key]')
+  .replace('par[p[0]] != p[1]', 'par[key] != Params[key]')
+  .replaceAll("p[0] != 'X' && p[0] != 'Y'", "key != 'X' && key != 'Y'");
+}
+
 const changes=[
+ ['DrawTextVisKD','f226f22d96504261',primitive],
+ ['FillRectKD','9f4302067b837e3e',primitive],
+ ['DrawRectKD','363c851c2af6d288',primitive],
+ ['FillCircleBarKD','06ae600fce6814f6',primitive],
  ['DrawCharacter','16aaebd012293682',character],
  ['KDDraw','ab634df03270d7c1',s=>s.replace(
   'for (let [k, v] of Object.entries(options)) {',
@@ -103,17 +119,37 @@ const changes=[
   'Object.keys(KDAssetsLoading).length || Object.keys(KDAtlasesLoading).length')],
  ['KDUpdateModelList','30afe7c432f63fae',wardrobe],
 ];
-module.exports=function patch(source){
- const edits=[];
+function plan(source,nested=[]){
+ const edits=nested.slice();
  for(const [name,expected,edit] of changes){
   const start=source.indexOf('\nfunction '+name+'(')+1;
   if(!start)continue;
   const end=source.indexOf('\n}',start)+2;
   if(end<=start)continue;
-  const text=source.slice(start,end).replace(/\r/g,'');
+  let text=source.slice(start,end).toString('utf8').replace(/\r/g,'');
   if(createHash('sha256').update(text).digest('hex').slice(0,16)!==expected)continue;
+  // KinkyDungeonDrawGame contains two autosaves. Verify the original
+  // function first, then fold nested edits into its replacement. Keep
+  // offsets in bytes until decoding each slice, including non-ASCII KD text.
+  const inside=nested.filter(([at])=>at>=start&&at<end);
+  if(inside.length){
+   let from=start;
+   text='';
+   for(const change of inside.sort((a,b)=>a[0]-b[0])){
+    const [at,to,replacement]=change;
+    if(at<from||to>end)throw Error('Overlapping KD edits in '+name);
+    text+=source.slice(from,at).toString('utf8')+replacement;
+    from=to;
+    edits.splice(edits.indexOf(change),1);
+   }
+   text=(text+source.slice(from,end).toString('utf8')).replace(/\r/g,'');
+  }
   edits.push([start,end,edit(text)]);
  }
+ return edits;
+}
+module.exports=function patch(source){
+ const edits=plan(source);
  let result='',from=0;
  for(const [start,end,changed] of edits.sort((a,b)=>a[0]-b[0])){
   result+=source.slice(from,start)+changed;
@@ -121,3 +157,4 @@ module.exports=function patch(source){
  }
  return result+source.slice(from);
 };
+module.exports.plan=plan;

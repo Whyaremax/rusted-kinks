@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <delayimp.h>
 #include <d3d11_1.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <node_api.h>
@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <unordered_map>
 #include <stdexcept>
+#include "texture-storage.h"
+#include "bc7.h"
 using Microsoft::WRL::ComPtr;
 using namespace std;
 static FARPROC WINAPI host(unsigned type,PDelayLoadInfo info){
@@ -79,12 +81,20 @@ case 15:return source[15].SampleLevel(samp,uv,0);case 31:return source[15].Sampl
 Texture2D maskTex[4]:register(t18);
 struct Mask {float4 u;float4 v;float4 rect;float4 disp;};
 cbuffer Layers:register(b0){Mask maps[4];}
+// R8/RG8 use the same UNORM filtering as RGBA8. Reconstruct the original
+// four channels before tinting, alpha multiplication or mask processing.
+float4 unpackColor(float4 c,uint format){
+ if(format==1)return c.rrrg;
+ if(format==2)return c.rrra;
+ if(format==3)return float4(0,0,0,c.r);
+ return c;
+}
 float4 sampleSprite(V v,float2 st){
  uint mode=(uint)round(v.effect.x);
  // Quantize point samples before adding a potentially much larger offset.
  // Otherwise rounding can nudge UVs just below an integer into its neighbor.
  if(v.effect.w>=4096)st=(clamp(floor(st*2048),0,2047)+.5+v.region.xy)/1024;
- float4 c=tex(st,mode>>1);
+ float4 c=unpackColor(tex(st,(mode>>1)&63),(mode>>7)&3);
  if(mode&1)c.rgb*=c.a;
  return c;
 }
@@ -98,9 +108,10 @@ float4 shade(V v,float2 pixel){
   if(m.u.w>0){
    float2 uv=float2(dot(m.u.xyz,float3(v.pos,1)),dot(m.v.xyz,float3(v.pos,1)));
    if(all(uv>=m.rect.xy)&&all(uv<=m.rect.zw)){
-    float4 z=maskTex[j].SampleLevel(samp,uv,0);
+    uint maskFlags=(uint)m.v.w;
+    float4 z=unpackColor(maskTex[j].SampleLevel(samp,uv,0),maskFlags>>1);
     // Rendered masks are already premultiplied. Canvas uploads are straight.
-    float2 premult=m.v.w>0?z.xy:z.xy*z.a;
+    float2 premult=(maskFlags&1)?z.xy:z.xy*z.a;
     if(m.u.w<1.5)visibility*=saturate(1-z.a+premult.x);
     else if(m.u.w<2.5){
      float2 delta=premult-.5*z.a;
@@ -111,9 +122,10 @@ float4 shade(V v,float2 pixel){
  }
  float4 c=sampleSprite(v,st);
  if(v.effect.y>0){
-  float4 l=lights.Sample(samp,v.uv);
+  uint formats=(uint)round(v.effect.x);
+  float4 l=unpackColor(lights.Sample(samp,v.uv),(formats>>9)&3);
   if(l.a>0)c.rgb*=l.rgb;
-  if(fog.Sample(samp,v.uv).a>0)c.rgb=lerp(.5,dot(c.rgb,float3(.2125,.7154,.0721)),1.03)*c.a;
+  if(unpackColor(fog.Sample(samp,v.uv),(formats>>11)&3).a>0)c.rgb=lerp(.5,dot(c.rgb,float3(.2125,.7154,.0721)),1.03)*c.a;
  }
  if(c.a>0 && v.effect.z!=1)c.rgb=pow(saturate(c.rgb),1/max(.01,v.effect.z));
  if(v.adjust.x!=0 || v.adjust.y!=1 || v.adjust.z!=1 || v.adjust.w!=1){
@@ -139,6 +151,9 @@ Texture2DMS<float4> retainedSamples:register(t22);
 Texture2D<float4> resolvedBytes:register(t23);
 float4 screenVS(uint n:SV_VertexID):SV_POSITION {
  return float4(n==1?3:-1,n==2?-3:1,0,1);
+}
+float4 expandPS(float4 p:SV_POSITION):SV_TARGET {
+ return unpackColor(source[0].Load(int3(p.xy,0)),(uint)maps[0].u.x);
 }
 // Have the actual adapter resolve every possible 8-bit sample sum once.
 // The result is a 2-16 KiB lookup texture. No readback, driver assumptions
@@ -170,16 +185,16 @@ float4 resolveWide(float4 p:SV_POSITION):SV_TARGET {
  for(uint i=0;i<n;i++)sum+=(uint4)round(retainedSamples.Load(int2(p.xy),i)*255);
  return resolved(sum);
 }
-// One output pixel covers four high-resolution pixels, each with four
-// independent coverage samples. Full and dirty frames use the same filter.
-float4 resolveGrid(float4 p:SV_POSITION):SV_TARGET {
- int2 origin=int2(p.xy)*2;
+// The retained surface is already shaded once per subpixel. Average the
+// complete grid, using output pixel coordinates even during partial updates.
+Texture2D<float4> supersampled:register(t24);
+float4 resolveSSAA(float4 p:SV_POSITION):SV_TARGET {
+ int2 origin=int2(p.xy)*SS_GRID;
  float4 sum=0;
- [unroll] for(int j=0;j<4;j++){
-  int2 q=origin+int2(j&1,j>>1);
-  [unroll] for(int i=0;i<4;i++)sum+=retainedSamples.Load(q,i);
- }
- return sum/16;
+ [loop] for(int y=0;y<SS_GRID;y++)
+  [loop] for(int x=0;x<SS_GRID;x++)
+   sum+=supersampled.Load(int3(origin+int2(x,y),0));
+ return sum/(SS_GRID*SS_GRID);
 }
 )";
 #include "coverage.h"
@@ -189,7 +204,9 @@ struct Texture {
  ComPtr<ID3D11RenderTargetView> target;
  ComPtr<ID3D11ShaderResourceView> srv;
  unsigned w=0,h=0;
- bool page=false,white=false;
+ rk::Channels channels=rk::RGBA;
+ unsigned storageSaved=0,solidPixel=0;
+ bool page=false,white=false,encoded=false;
 };
 struct Instance {float v[28];};
 struct Key {unsigned id,blend,sampler,light,fog;bool fine=false;};
@@ -208,14 +225,21 @@ struct Engine {
  ComPtr<ID3D11ShaderResourceView> retainedView,rounding;
  ComPtr<ID3D11VertexShader> screenVS;
  ComPtr<ID3D11PixelShader> resolvePS;
+ ComPtr<ID3D11PixelShader> expandPS;
+ atomic<long long> storageSaved{0};
+ atomic<unsigned> compactTextures{0};
+ atomic<long long> bc7BytesSaved{0};
+ atomic<unsigned> bc7Textures{0};
  atomic<unsigned> partialPresents{0},partialFallbacks{0};
  atomic<unsigned long long> presentPixels{0};
  ComPtr<ID3D11DeviceContext1> ctx1;
- ComPtr<ID3D11Buffer> layers,indices[16];
+ ComPtr<ID3D11Buffer> layers,indices[32];
  float mappings[64]={};unsigned masks[4]={},maskCount=0;bool resetMasks=false;
  ComPtr<ID3D11Buffer> vb; ComPtr<ID3D11InputLayout> layout;
  ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps,portraitPS,spritePS;
  ID3D11PixelShader* boundPS=nullptr;
+ unsigned msaaMask=1;
+ UINT64 aaBytes=0;
  unsigned requested=1,sampleCount=1,grid=1;bool samplePortrait=false,plain=true;
  atomic<unsigned> resolves{0},portraitBatches{0};
  ComPtr<ID3D11SamplerState> samples[2]; ComPtr<ID3D11BlendState> blends[4];
@@ -225,6 +249,11 @@ struct Engine {
  unsigned cursor=0,activeBlend=~0u;
  vector<Instance> batch; Key key={}; unsigned current=0; float w=2000,h=1000;
  mutex lock; condition_variable ready; deque<vector<float>> queue; thread worker;
+ // Recycle only small draw buffers. A one-off atlas upload must not set
+ // the permanent high-water mark of the render queue.
+ vector<float> recycle[2];
+ unsigned reusedBuffers=0;
+ bool bc7=false,bc7Supported=false;
  atomic<bool> stop{false},capture{false};
  atomic<unsigned> frames{0},calls{0},quads{0},pending{0},uploads{0};
  atomic<long long> bytes{0}; atomic<unsigned long long> submitUs{0};
@@ -232,8 +261,17 @@ struct Engine {
  atomic<bool> refresh{true};
  atomic<unsigned> unchanged{0};
  #include "portrait.inl"
- void init(HWND parent,unsigned width,unsigned height,unsigned aa,bool portrait ){
-  require(aa==1||aa==2||aa==4||aa==8||aa==16);requested=aa;
+ ComPtr<ID3DBlob> compile(const char* name,const char* profile){
+  ComPtr<ID3DBlob> b,e;
+  auto side=to_string(grid);
+  D3D_SHADER_MACRO defines[]={{"SS_GRID",side.c_str()},{nullptr,nullptr}};
+  HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,defines,nullptr,name,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,&e);
+  if(FAILED(hr)&&e)throw runtime_error((char*)e->GetBufferPointer());check(hr);return b;
+ }
+ void init(HWND parent,unsigned width,unsigned height,unsigned aa,bool portrait,unsigned scale,bool compress){
+  require(aa==1||aa==2||aa==4||aa==8||aa==16||aa==32);
+  require(scale>=1&&scale<=32&&(scale==1||aa==1));
+  requested=aa*scale*scale;
   require(IsWindow(parent)&&width>0&&height>0&&width<=8192&&height<=8192);
   WNDCLASSW wc={};wc.lpfnWndProc=pane;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"KD11View";
   RegisterClassW(&wc);
@@ -245,6 +283,10 @@ struct Engine {
   D3D_FEATURE_LEVEL fl=D3D_FEATURE_LEVEL_11_0;
   check(D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&fl,1,D3D11_SDK_VERSION,&desc,&swap,&d,nullptr,&ctx));
   ComPtr<IDXGIDevice> dx;check(d.As(&dx));ComPtr<IDXGIAdapter> gpu;check(dx->GetAdapter(&gpu));adapter=adapterName(gpu.Get());
+  UINT bcFlags=0;
+  bc7Supported=SUCCEEDED(d->CheckFormatSupport(DXGI_FORMAT_BC7_UNORM,&bcFlags))&&
+   (bcFlags&D3D11_FORMAT_SUPPORT_TEXTURE2D)&&(bcFlags&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
+  bc7=compress&&bc7Supported;
   Texture& view=textures[0];view.w=width;view.h=height;check(swap->GetBuffer(0,IID_PPV_ARGS(&back)));
   swap.As(&chain);
   D3D11_TEXTURE2D_DESC retained={};back->GetDesc(&retained);retained.MiscFlags=0;retained.BindFlags=D3D11_BIND_RENDER_TARGET;
@@ -252,39 +294,44 @@ struct Engine {
   // Never resolve an unchanged frame. Fall back when unsupported or under memory pressure.
   UINT support=0;
   const UINT needed=D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET|D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
-  if(aa>1&&SUCCEEDED(d->CheckFormatSupport(retained.Format,&support))&&(support&needed)==needed){
-   for(unsigned mode:{16u,0u,8u,4u,2u}){
-    if(mode>aa||(!mode&&aa!=16))continue;
-    const unsigned n=mode?mode:4,scale=mode?1:2;
-    if(!mode&&(width>4096||height>4096||!(support&D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD)))continue;
-    retained.Width=width*scale;retained.Height=height*scale;
+  DXGI_ADAPTER_DESC adapterDesc={};check(gpu->GetDesc(&adapterDesc));
+  aaBytes=max<UINT64>(adapterDesc.DedicatedVideoMemory,adapterDesc.SharedSystemMemory/2);
+  ComPtr<IDXGIAdapter3> gpu3;DXGI_QUERY_VIDEO_MEMORY_INFO mem={};
+  if(SUCCEEDED(gpu.As(&gpu3))&&SUCCEEDED(gpu3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&mem))&&mem.Budget)
+   aaBytes=mem.Budget-min(mem.Budget,mem.CurrentUsage);
+  aaBytes-=aaBytes/4; // leave room for atlases, transient targets and the desktop
+  if(SUCCEEDED(d->CheckFormatSupport(retained.Format,&support))&&(support&needed)==needed){
+   for(unsigned n=2;n<=32;n*=2){
     UINT levels=0;
-    if(FAILED(d->CheckMultisampleQualityLevels(retained.Format,n,&levels))||!levels)continue;
-    retained.SampleDesc={n,0};
-    retained.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-    ComPtr<ID3D11Texture2D> surface;ComPtr<ID3D11RenderTargetView> target;
-    if(FAILED(d->CreateTexture2D(&retained,nullptr,&surface))){
-     if(!mode)continue;
-     retained.BindFlags=D3D11_BIND_RENDER_TARGET;
-     if(FAILED(d->CreateTexture2D(&retained,nullptr,&surface)))continue;
-    }
-    if(FAILED(d->CreateRenderTargetView(surface.Get(),nullptr,&target)))continue;
-    if(!mode&&FAILED(d->CreateShaderResourceView(surface.Get(),nullptr,&retainedView)))continue;
-    view.pixels=surface;view.target=target;sampleCount=n;grid=scale;break;
+    if(SUCCEEDED(d->CheckMultisampleQualityLevels(retained.Format,n,&levels))&&levels)msaaMask|=n;
    }
   }
-  if(sampleCount==1){
+  auto allocate=[&](unsigned n,unsigned side){
+   if(width*side>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION||height*side>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION||
+      4ull*width*height*n*side*side>aaBytes)return false;
+   auto descAA=retained;
+   descAA.Width=width*side;descAA.Height=height*side;descAA.SampleDesc={n,0};
+   descAA.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+   ComPtr<ID3D11Texture2D> surface;ComPtr<ID3D11RenderTargetView> target;
+   if(FAILED(d->CreateTexture2D(&descAA,nullptr,&surface))){
+    if(side>1)return false;
+    descAA.BindFlags=D3D11_BIND_RENDER_TARGET;
+    if(FAILED(d->CreateTexture2D(&descAA,nullptr,&surface)))return false;
+   }
+   if(FAILED(d->CreateRenderTargetView(surface.Get(),nullptr,&target)))return false;
+   if(side>1&&FAILED(d->CreateShaderResourceView(surface.Get(),nullptr,&retainedView)))return false;
+   view.pixels=surface;view.target=target;sampleCount=n;grid=side;return true;
+  };
+  for(unsigned side=scale;side>1;--side)if(allocate(1,side))break;
+  for(unsigned n=aa;n>1;n/=2)if((msaaMask&n)&&allocate(n,1))break;
+  if(!view.pixels){
+
    retained.BindFlags=D3D11_BIND_RENDER_TARGET;
    retained.SampleDesc={1,0};
    check(d->CreateTexture2D(&retained,nullptr,&view.pixels));
    check(d->CreateRenderTargetView(view.pixels.Get(),nullptr,&view.target));
   }
   check(ctx.As(&ctx1));
-  auto compile=[](const char* name,const char* profile){
-   ComPtr<ID3DBlob> b,e;
-   HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,name,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,&e);
-   if(FAILED(hr)&&e)throw runtime_error((char*)e->GetBufferPointer());check(hr);return b;
-  };
   auto v=compile("vs","vs_5_0"),p=compile("ps","ps_5_0");
   check(d->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs));
   check(d->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,&ps));
@@ -293,10 +340,10 @@ struct Engine {
    auto basic=compile("spritePS","ps_5_0");
    check(d->CreatePixelShader(basic->GetBufferPointer(),basic->GetBufferSize(),nullptr,&spritePS));
   }catch(const runtime_error&){spritePS.Reset();}
-  if((chain||grid>1)&&sampleCount>1){
+  if(grid>1||(chain&&sampleCount>1)){
    try{
     auto triangle=compile("screenVS","vs_5_0");
-    auto resolve=compile(grid>1?"resolveGrid":sampleCount>4?"resolveWide":sampleCount==4?"resolve4":"resolve2","ps_5_0");
+    auto resolve=compile(grid>1?"resolveSSAA":sampleCount>4?"resolveWide":sampleCount==4?"resolve4":"resolve2","ps_5_0");
     check(d->CreateRenderTargetView(back.Get(),nullptr,&display));
     if(!retainedView)check(d->CreateShaderResourceView(view.pixels.Get(),nullptr,&retainedView));
     check(d->CreateVertexShader(triangle->GetBufferPointer(),triangle->GetBufferSize(),nullptr,&screenVS));
@@ -345,6 +392,9 @@ struct Engine {
   initCoverage();
   worker=thread([this]{run();});
  }
+ unsigned channelsOf(unsigned id)const{
+  return id&&id!=current?unsigned(textures.at(id).channels):0;
+ }
  void flush(){
   if(batch.empty()){count=0;plain=true;return;}
   // Append until the instance buffer wraps. Previously even a one-quad
@@ -356,7 +406,11 @@ struct Engine {
   ctx->Unmap(vb.Get(),0);
   auto get=[&](unsigned id){return id&&id!=current?textures.at(id).srv.Get():nullptr;};
   ID3D11ShaderResourceView* resources[22]={};
-  for(unsigned i=0;i<maskCount;i++)resources[18+i]=get(masks[i]);
+  for(unsigned i=0;i<maskCount;i++){
+   resources[18+i]=get(masks[i]);
+   auto& flags=mappings[i*16+7];
+   flags=(flags>0?1.f:0.f)+2.f*channelsOf(masks[i]);
+  }
   if(maskCount||resetMasks)ctx->UpdateSubresource(layers.Get(),0,nullptr,mappings,0,0);
   resetMasks=maskCount>0;maskCount=0;
   if(resetMasks)memset(mappings,0,sizeof(mappings));
@@ -384,9 +438,14 @@ struct Engine {
  void erase(unsigned id){
   auto it=textures.find(id);
   if(it!=textures.end()&&it->second.coverage.width)previousLayers.clear();
-  if(it!=textures.end()){savedBytes-=savings(it->second);bytes-=4LL*it->second.w*it->second.h;textures.erase(it);}
+  if(it!=textures.end()){
+   auto& t=it->second;
+   if(t.encoded){bc7BytesSaved-=t.storageSaved;bc7Textures--;}
+   else if(t.storageSaved){storageSaved-=t.storageSaved;compactTextures--;}
+   savedBytes-=savings(t);bytes-=4LL*t.w*t.h-t.storageSaved;textures.erase(it);
+  }
  }
- void create(unsigned id,unsigned width,unsigned height,const float* pixels,bool page=false){
+ void create(unsigned id,unsigned width,unsigned height,const float* pixels,bool page=false,bool allowBC7=false){
   require(id&&width&&height&&width<=8192&&height<=8192);
   erase(id);require(textures.size()<32768&&bytes+4LL*width*height<=4096LL*1024*1024);
   auto& t=textures[id]; t.w=width;t.h=height;t.page=page;
@@ -397,10 +456,81 @@ struct Engine {
   desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
   desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|(pixels||page?0:D3D11_BIND_RENDER_TARGET);
   D3D11_SUBRESOURCE_DATA init={pixels,width*4,0};
-  check(d->CreateTexture2D(&desc,pixels?&init:nullptr,&t.pixels));
-  check(d->CreateShaderResourceView(t.pixels.Get(),nullptr,&t.srv));
+  if(pixels&&!page){
+   auto packed=rk::packUpload(pixels,size_t(width)*height);
+   if(packed.solid){
+    desc.Width=desc.Height=1;init.SysMemPitch=4;
+    memcpy(&t.solidPixel,pixels,4);t.storageSaved=4*(width*height-1);
+   }else if(packed.channels!=rk::RGBA){
+    auto narrow=desc;
+    unsigned stride=packed.channels==rk::GrayAlpha?2u:1u;
+    narrow.Format=stride==2?DXGI_FORMAT_R8G8_UNORM:DXGI_FORMAT_R8_UNORM;
+    D3D11_SUBRESOURCE_DATA src={packed.data.data(),width*stride,0};
+    if(SUCCEEDED(d->CreateTexture2D(&narrow,&src,&t.pixels))&&
+       SUCCEEDED(d->CreateShaderResourceView(t.pixels.Get(),nullptr,&t.srv))){
+     t.channels=packed.channels;t.storageSaved=(4-stride)*width*height;
+    }else{t.srv.Reset();t.pixels.Reset();}
+   }else if(allowBC7&&bc7&&!(width%4)&&!(height%4)){
+    // BC7 filters and decodes directly in the texture unit. Leave mutable
+    // pages and render targets in their original format. The upload itself
+    // carries no information about future mask or lighting use.
+    vector<unsigned char> blocks;
+    if(rkbc7::encode(width,height,pixels,blocks)&&blocks.size()==size_t(width)*height){
+     auto encoded=desc;encoded.Format=DXGI_FORMAT_BC7_UNORM;
+     D3D11_SUBRESOURCE_DATA src={blocks.data(),width*4,0};
+     if(SUCCEEDED(d->CreateTexture2D(&encoded,&src,&t.pixels))&&
+        SUCCEEDED(d->CreateShaderResourceView(t.pixels.Get(),nullptr,&t.srv))){
+      t.encoded=true;t.storageSaved=3*width*height;
+     }else{t.srv.Reset();t.pixels.Reset();}
+    }
+   }
+  }
+  if(!t.srv){
+   check(d->CreateTexture2D(&desc,pixels?&init:nullptr,&t.pixels));
+   check(d->CreateShaderResourceView(t.pixels.Get(),nullptr,&t.srv));
+  }
   if(!pixels&&!page)check(d->CreateRenderTargetView(t.pixels.Get(),nullptr,&t.target));
-  bytes+=4LL*width*height;uploads++;
+  if(t.encoded){bc7BytesSaved+=t.storageSaved;bc7Textures++;}
+  else if(t.storageSaved){storageSaved+=t.storageSaved;compactTextures++;}
+  bytes+=4LL*width*height-t.storageSaved;uploads++;
+ }
+ // A source can acquire a writable render target later. Keep the conversion
+ // on the GPU, without filtering, tinting, blending or a readback.
+ void promote(unsigned id,unsigned width,unsigned height,bool preserve){
+  const auto& old=textures.at(id);require(!old.page);
+  auto original=old.pixels;auto srv=old.srv;
+  const auto channels=old.channels;const bool encoded=old.encoded;
+  const unsigned pixel=old.solidPixel,compressed=old.storageSaved;
+  create(id,width,height,nullptr);
+  if(!preserve)return;
+  auto& dst=textures.at(id);
+  if(!compressed){ctx->CopyResource(dst.pixels.Get(),original.Get());return;}
+  if(channels==rk::RGBA&&!encoded){
+   float color[4];for(unsigned i=0;i<4;i++)color[i]=float((pixel>>(8*i))&255)/255.f;
+   ctx->ClearRenderTargetView(dst.target.Get(),color);return;
+  }
+  if(!screenVS){
+   auto triangle=compile("screenVS","vs_5_0");
+   check(d->CreateVertexShader(triangle->GetBufferPointer(),triangle->GetBufferSize(),nullptr,&screenVS));
+  }
+  if(!expandPS){
+   auto shaderCode=compile("expandPS","ps_5_0");
+   check(d->CreatePixelShader(shaderCode->GetBufferPointer(),shaderCode->GetBufferSize(),nullptr,&expandPS));
+  }
+  D3D11_VIEWPORT vp={0,0,float(width),float(height),0,1};
+  D3D11_RECT rect={0,0,LONG(width),LONG(height)};
+  ctx->RSSetViewports(1,&vp);ctx->RSSetScissorRects(1,&rect);
+  ctx->OMSetRenderTargets(1,dst.target.GetAddressOf(),nullptr);
+  ctx->OMSetBlendState(nullptr,nullptr,~0u);activeBlend=~0u;
+  ctx->IASetInputLayout(nullptr);ctx->VSSetShader(screenVS.Get(),nullptr,0);
+  float info[64]={float(channels)};
+  ctx->UpdateSubresource(layers.Get(),0,nullptr,info,0,0);
+  ctx->PSSetShader(expandPS.Get(),nullptr,0);
+  ctx->PSSetShaderResources(0,1,srv.GetAddressOf());
+  ctx->Draw(3,0);
+  ctx->UpdateSubresource(layers.Get(),0,nullptr,mappings,0,0);
+  ctx->IASetInputLayout(layout.Get());ctx->VSSetShader(vs.Get(),nullptr,0);
+  ctx->PSSetShader(boundPS,nullptr,0);
  }
  void calibrate(ID3DBlob* code){
   ComPtr<ID3D11PixelShader> calibrator;
@@ -439,7 +569,7 @@ struct Engine {
  void transferRects(const RECT* rects,unsigned n){
   // Every changed region is copied from the complete retained surface,
   // including overlaps with earlier frames. No reliance on back buffer age.
-  if(sampleCount==1){
+  if(sampleCount==1&&grid==1){
    auto& t=textures.at(0);
    for(unsigned i=0;i<n;i++){
     const auto& r=rects[i];
@@ -455,12 +585,12 @@ struct Engine {
   ctx->IASetInputLayout(nullptr);
   ctx->VSSetShader(screenVS.Get(),nullptr,0);
   ctx->PSSetShader(resolvePS.Get(),nullptr,0);
-  ctx->PSSetShaderResources(22,1,retainedView.GetAddressOf());
+  ctx->PSSetShaderResources(grid>1?24:22,1,retainedView.GetAddressOf());
   for(unsigned i=0;i<n;i++){
    ctx->RSSetScissorRects(1,rects+i);ctx->Draw(3,0);
   }
   ID3D11ShaderResourceView* empty=nullptr;
-  ctx->PSSetShaderResources(22,1,&empty);
+  ctx->PSSetShaderResources(grid>1?24:22,1,&empty);
   ctx->OMSetRenderTargets(0,nullptr,nullptr);
   ctx->IASetInputLayout(layout.Get());
   ctx->VSSetShader(vs.Get(),nullptr,0);
@@ -487,9 +617,10 @@ struct Engine {
   while(off<data.size()){
    unsigned op=number();
    if(op!=4&&op!=11&&op!=12)flush();
-   if(op==1){
+   if(op==1||op==13){
     unsigned id=number(),x=number(),y=number();require(x<=8192&&y<=8192);
-    create(id,x,y,take(size_t(x)*y));
+    // Mutable uploads (13) can use exact packing, but never lossy BC7.
+    create(id,x,y,take(size_t(x)*y),false,op==1);
    }else if(op==10){
     // Lazily allocate one page for many padded game sprites.
     unsigned id=number(),left=number(),top=number(),x=number(),y=number();
@@ -512,13 +643,7 @@ struct Engine {
     if(current&&(!textures.count(current)||textures.at(current).w!=tw||textures.at(current).h!=th))create(current,tw,th,nullptr);
     // An uploaded source can subsequently become a render destination.
     // Preserve its contents for incremental draws, but never repurpose atlas pages.
-    if(current&&!textures.at(current).target){
-     const auto& source=textures.at(current);
-     require(!source.page);
-     auto original=source.pixels;
-     create(current,tw,th,nullptr);
-     if(clear!=1)ctx->CopyResource(textures.at(current).pixels.Get(),original.Get());
-    }
+    if(current&&!textures.at(current).target)promote(current,tw,th,clear!=1);
     auto& t=textures.at(current);require(t.target.Get()!=nullptr);
     if(current){
      if(op==8||t.coverage.width)previousLayers.clear();
@@ -542,7 +667,7 @@ struct Engine {
      }else whole=true;
     }
     auto physical=rect;
-    if(!current&&grid>1)physical={rect.left*2,rect.top*2,rect.right*2,rect.bottom*2};
+    if(!current&&grid>1)physical={rect.left*LONG(grid),rect.top*LONG(grid),rect.right*LONG(grid),rect.bottom*LONG(grid)};
     if(clear==2)ctx1->ClearView(t.target.Get(),color,&physical,1);
     else if(clear)ctx->ClearRenderTargetView(t.target.Get(),color);
     ctx->RSSetScissorRects(1,&physical);
@@ -588,6 +713,8 @@ struct Engine {
     for(int j:{0,2,4,6,16,18}){v[j]/=w;v[j+1]/=h;}
     const auto& texture=textures.at(k.id);
     if(texture.white)v[20]=64;
+    // The lower 7 bits contain premultiplication and sampler slot (or white).
+    v[20]+=float((unsigned(texture.channels)<<7)|(channelsOf(k.light)<<9)|(channelsOf(k.fog)<<11));
     if(v[23]<0&&(!texture.coverage.width||current))v[23]=0;
     if(op==4)plain=plain&&v[16]==0&&v[17]==0&&v[18]==1&&v[19]==1&&v[21]==0&&
                       v[22]==1&&v[23]>=0&&v[24]==0&&v[25]==1&&v[26]==1&&v[27]==1;
@@ -633,7 +760,12 @@ struct Engine {
     vector<float> data;
     {unique_lock<mutex> g(lock);ready.wait(g,[&]{return stop||!queue.empty();});
      if(stop)return;data.swap(queue.front());queue.pop_front();}
-    execute(data);pending--;
+    execute(data);
+    if(data.capacity()<=65536){
+     lock_guard<mutex> g(lock);
+     for(auto& slot:recycle)if(!slot.capacity()){slot.swap(data);break;}
+    }
+    pending--;
    }
   }catch(const exception& ex){lock_guard<mutex> g(lock);error=ex.what();stop=true;}
  }
@@ -652,8 +784,9 @@ static napi_value call(napi_env env,napi_callback_info ci){
   require(napi_get_cb_info(env,ci,&n,a,nullptr,nullptr)==napi_ok&&n>0&&napi_get_value_uint32(env,a[0],&op)==napi_ok);
   if(n>1)require(napi_get_buffer_info(env,a[1],&data,&len)==napi_ok);
   if(op==0){
-   require((len==16||len==24)&&!engine);auto v=(unsigned*)data;
-   auto e=make_unique<Engine>();e->init(*(HWND*)data,v[2],v[3],len>=24?v[4]:1,len>=24&&v[5]!=0);engine=e.release();
+   require((len==16||len==24||len==32||len==36)&&!engine);auto v=(unsigned*)data;
+   require(len!=36||v[8]<=1);
+   auto e=make_unique<Engine>();e->init(*(HWND*)data,v[2],v[3],len>=24?v[4]:1,len>=24&&v[5]!=0,len>=32?v[7]:1,len==36&&v[8]);engine=e.release();
   }
   if(op==10){
    ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -669,8 +802,16 @@ static napi_value call(napi_env env,napi_callback_info ci){
   }
   if(op==1){
    require(len>0&&len%4==0&&len<=128*1024*1024);
+   vector<float> packet;
+   if(len<=262144){
+    lock_guard<mutex> g(e.lock);
+    for(auto& slot:e.recycle)if(slot.capacity()>=len/4){packet.swap(slot);e.reusedBuffers++;break;}
+   }
+   // Copy before acquiring the queue lock, so large uploads don't block
+   // the render thread from consuming commands already in flight.
+   packet.assign((float*)data,(float*)data+len/4);
    {lock_guard<mutex> g(e.lock);if(e.stop)throw runtime_error(e.error);require(e.pending<16);
-    e.queue.emplace_back((float*)data,(float*)data+len/4);e.pending++;}
+    e.queue.push_back(move(packet));e.pending++;}
    e.ready.notify_one();
   }else if(op==2){
    auto v=(int*)data;require(len>=16&&len%16==0&&len<=16384);
@@ -689,6 +830,8 @@ static napi_value call(napi_env env,napi_callback_info ci){
   napi_create_object(env,&out);
   auto stat=[&](const char* name,double value){napi_value val;napi_create_double(env,value,&val);napi_set_named_property(env,out,name,val);};
   stat("frames",e.frames);stat("draws",e.calls);stat("quads",e.quads);stat("pending",e.pending);
+  stat("bc7",e.bc7);stat("bc7Supported",e.bc7Supported);stat("reusedBuffers",e.reusedBuffers);
+  if(op==0){stat("msaaMask",e.msaaMask);stat("maxSide",D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);stat("aaBytes",double(e.aaBytes));}
   stat("requestedSamples",e.requested);stat("samples",e.sampleCount);
   stat("grid",e.grid);stat("effectiveSamples",e.sampleCount*e.grid*e.grid);
   if(op==0)stat("initThread",GetCurrentThreadId());
@@ -699,6 +842,8 @@ static napi_value call(napi_env env,napi_callback_info ci){
   stat("maps",e.mapsReady);stat("coverageErrors",e.mapFailures);stat("plans",e.plans);
   stat("planHits",e.planHits);
   stat("coveredTexels",double(e.coveredTexels.load()));stat("emptyTexels",double(e.emptyTexels.load()));
+  stat("storageSaved",double(e.storageSaved.load()));stat("compactTextures",e.compactTextures);
+  stat("bc7BytesSaved",double(e.bc7BytesSaved.load()));stat("bc7Textures",e.bc7Textures);
   stat("textureBytes",double(e.bytes.load()));stat("uploads",e.uploads);stat("submitMs",double(e.submitUs.load())*.001);
   napi_value name;napi_create_string_utf8(env,e.adapter.c_str(),NAPI_AUTO_LENGTH,&name);napi_set_named_property(env,out,"adapter",name);
   return out;

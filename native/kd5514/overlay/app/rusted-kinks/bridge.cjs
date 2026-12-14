@@ -7,7 +7,7 @@ if(process.isMainFrame&&location.protocol==='file:'&&location.pathname.endsWith(
   contextBridge.exposeInMainWorld('rustedGraphics',{
    ...startup,...(startup.stream?{
     bridgeMod:()=>ipcRenderer.invoke('rk-bridge-mod'),
-    archive:i=>ipcRenderer.invoke('rk-archive',i),
+    archive:(i,offset)=>ipcRenderer.invoke('rk-archive',i,offset),
     catalog:()=>ipcRenderer.invoke('rk-catalog'),
     onImage:fn=>{ipcRenderer.on('rk-image',async(_,id,url)=>{
      let data=null;
@@ -18,6 +18,8 @@ if(process.isMainFrame&&location.protocol==='file:'&&location.pathname.endsWith(
   });
   if(startup.running.renderer==='native')contextBridge.exposeInMainWorld('kd11Output',{
    mode:startup.running.profile,
+   bc7:!!startup.info?.bc7,
+   onRefresh:fn=>{ipcRenderer.on('kd11-refresh',()=>fn())},
    packet:bytes=>ipcRenderer.invoke('kd11-packet',bytes),
    bounds:rects=>ipcRenderer.send('kd11-bounds',rects)
   });

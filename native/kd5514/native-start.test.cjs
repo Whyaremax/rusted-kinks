@@ -12,9 +12,9 @@ const html=['Game/pixi.min.js','Scripts/lib/pixi-filters.js','./out/main.js']
 const bundle='2142f55f0d58cbeb9136a061cdb76e7b856a7eb6716d10643b9ab97061267bab';
 
 async function launch({platform='linux',display=':1',renderer='native',profile='desktop',
-                       fail=false,xid=1024}={}){
+                       fail=false,xid=1024,bc7=false,leanUI=true,samples=16}={}){
  const root=path.dirname(dir),calls=[],addons=[],switches={},preloads=[],api={};
- const prefs={read:()=>({...options.defaults,renderer,profile,samples:16}),save:x=>x};
+ const prefs={read:()=>({...options.defaults,renderer,profile,samples,bc7,leanUI}),save:x=>x};
  const app=Object.assign(new EventEmitter(),{
   getAppPath:()=>root,getPath:()=>root,whenReady:()=>Promise.resolve(),
   commandLine:{removeSwitch:key=>delete switches[key],appendSwitch:(key,v)=>switches[key]=v}
@@ -51,7 +51,7 @@ async function launch({platform='linux',display=':1',renderer='native',profile='
    addons.push(key);
    return (op,bytes)=>{
     calls.push([op,bytes&&Buffer.from(bytes)]);
-    if(op===0&&fail&&bytes.readUInt32LE(16)!==4)throw Error('unavailable');
+    if(op===0&&fail&&(platform==='linux'||bytes.readUInt32LE(16)!==1))throw Error('unavailable');
     return op===8?0:{adapter:'test GPU'};
    };
   }
@@ -76,7 +76,7 @@ test('Linux Vulkan uses X11, passes the XID and routes scene calls to the Linux 
  assert.match(g.page,/rusted-kinks\/scene.js/);
  assert.equal(out.mode,'desktop');
  assert.equal(calls[0][1].length,24);
- assert.deepEqual([0,4,8,12,16,20].map(i=>calls[0][1].readUInt32LE(i)),[1024,0,4000,2000,1,0]);
+ assert.deepEqual([0,4,8,12,16,20].map(i=>calls[0][1].readUInt32LE(i)),[1024,0,4000,2000,16,0]);
  await out.packet(new Uint8Array([3,2,1,0]));
  out.bounds([0,0,400,200]);win.emit('resize');win.emit('closed');
  assert.deepEqual(calls.map(c=>c[0]),[0,8,1,2,7,6]);
@@ -91,19 +91,44 @@ test('Linux preserves Pixi on Wayland, invalid parent handles or failed Vulkan i
   assert.equal(kd11Output,undefined);
   if(opts.display===''||opts.renderer)assert.deepEqual(switches,{});
   assert.deepEqual(addons,opts.fail?['./kdvk.node']:[]);
-  assert.deepEqual(calls.map(c=>c[0]),opts.fail?[0,6]:[]);
+  assert.deepEqual(calls.map(c=>c[0]),opts.fail?[0,0,6]:[]);
   const saved=await g.save({...options.defaults,renderer:'on12',samples:16});
-  assert.equal(saved.renderer,'pixi');assert.equal(saved.samples,1);assert.equal(saved.portraits,false);
+  assert.equal(saved.renderer,'pixi');assert.equal(saved.samples,16);assert.equal(saved.portraits,false);
  }
 });
 test('Windows keeps DX11 AA fallback and 11 on 12 selection',async()=>{
  const {calls,addons,switches,rustedGraphics:g}=await launch({platform:'win32',profile:'laptop',fail:true});
  assert.equal(g.nativeBackend,'dx11');
- assert.deepEqual(switches,{'use-gl':'angle','use-angle':'d3d11'});
+ assert.deepEqual(switches,{'use-gl':'angle','use-angle':'d3d11','disable-gpu-compositing':undefined});
  assert.deepEqual(addons,['./kd11-aa.node']);
- assert.deepEqual(calls.map(c=>c[1].readUInt32LE(16)),[16,4]);
+ assert.deepEqual(calls.map(c=>c[1].readUInt32LE(16)),[16,1]);
  assert.deepEqual([4,8,12,20].map(i=>calls[0][1].readUInt32LE(i)),[1234,2000,1000,1]);
  const pixi=await launch({platform:'win32',renderer:'on12'});
  assert.equal(pixi.switches['use-angle'],'d3d11on12');
  assert.deepEqual(pixi.addons,[]);
+});
+test('the native bridge requests a single-sampled SSAA grid on both platforms',async()=>{
+ for(const platform of ['win32','linux']){
+  const {calls}=await launch({platform,samples:'ss3'});
+  assert.equal(calls[0][1].length,32);
+  assert.deepEqual([16,20,28].map(i=>calls[0][1].readUInt32LE(i)),[1,0,3]);
+ }
+});
+test('BC7 keeps the SSAA grid and the reserved word on both platforms',async()=>{
+ for(const platform of ['win32','linux']){
+  for(const samples of [4,'ss3']){
+   const {calls}=await launch({platform,samples,bc7:true});
+   assert.equal(calls[0][1].length,36);
+   assert.deepEqual([16,24,28,32].map(i=>calls[0][1].readUInt32LE(i)),samples===4?[4,0,1,1]:[1,0,3,1]);
+  }
+ }
+});
+test('software composition is scoped to native Windows and can be disabled',async()=>{
+ for(const args of [{platform:'linux'},{platform:'win32',renderer:'pixi'},{platform:'win32',renderer:'on12'},{platform:'win32',leanUI:false}]){
+  const {switches}=await launch(args);
+  assert(!Object.hasOwn(switches,'disable-gpu-compositing'));
+ }
+ const {switches}=await launch({platform:'win32'});
+ assert(Object.hasOwn(switches,'disable-gpu-compositing'));
+ assert(!Object.hasOwn(switches,'disable-gpu'));
 });

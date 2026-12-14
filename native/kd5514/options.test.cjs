@@ -56,11 +56,11 @@ function menu(running=defaults,extra={}){
  box.draw();return box;
 }
 test('graphics and performance folders preserve independent preferences and gate portrait AA',async()=>{
- const m=menu();
+ const m=menu(defaults,{info:{msaaMask:15,maxSide:16384,aaBytes:2**30,samples:2}});
  assert(!m.buttons.has('RKFolder_KDHybrid'));
  assert(m.row('samples').block());await m.click('renderer');
  assert.equal(m.saved.renderer,'native');assert(!m.row('portraits').block());
- for(const samples of [4,8,16,1]){await m.click('samples');assert.equal(m.saved.samples,samples)}
+ for(const samples of [4,8,'ss2','ss3','ss4',1]){await m.click('samples');assert.equal(m.saved.samples,samples)}
  assert(m.row('portraits').block());
  m.select('Performance');assert(!m.row('samples'));
  await m.click('profile');await m.click('turns');
@@ -84,20 +84,23 @@ test('late Hybrid registration uses the original controls and settings key, incl
 });
 test('native notes update after a click, report the real AA mode and avoid clicks on other tabs',async()=>{
  const running={...defaults,renderer:'native',samples:16};
- const m=menu(running,{info:{grid:2,samples:4,effectiveSamples:16,portraitAA:true}});
- assert.match(m.notes.join(' '),/16x hybrid/);
- assert.match(m.notes.join(' '),/488 MiB/);
- await m.click('samples');assert.equal(m.saved.samples,1);
+ const m=menu(running,{info:{grid:1,samples:8,msaaMask:15,maxSide:16384,aaBytes:2**30,portraitAA:true}});
+ assert.match(m.notes.join(' '),/8x MSAA/);
+ assert.match(m.notes.join(' '),/244 MiB/);
+ assert.match(m.notes.join(' '),/limited by device/);
+ await m.click('samples');assert.equal(m.saved.samples,'ss2');
  assert.match(m.notes.join(' '),/Saved/);
  await m.click('renderer');assert.equal(m.saved.renderer,'on12');
 });
 test('Linux graphics offers only PixiJS and Native Vulkan, including when startup fell back',async()=>{
  const native={...defaults,renderer:'native',samples:1,portraits:false};
- const m=menu(native,{nativeBackend:'vulkan',info:{adapter:'test GPU'}});
+ const m=menu(native,{nativeBackend:'vulkan',info:{adapter:'test GPU',samples:1,msaaMask:5,maxSide:32768,aaBytes:2**30}});
  assert.match(m.row('renderer').name,/Native Vulkan/);
- assert(!m.row('samples')&&!m.row('portraits'));
+ assert(m.row('samples')&&!m.row('portraits'));
  assert.match(m.notes.join(' '),/X11 or XWayland/);
- assert.doesNotMatch(m.notes.join(' '),/DX11|AA/);
+ assert.doesNotMatch(m.notes.join(' '),/DX11/);
+ await m.click('samples');assert.equal(m.saved.samples,4);
+ await m.click('samples');assert.equal(m.saved.samples,'ss2');
  await m.click('renderer');
  assert.equal(m.saved.renderer,'pixi');
  assert.doesNotMatch(m.row('renderer').name,/DX11/);
@@ -106,4 +109,57 @@ test('Linux graphics offers only PixiJS and Native Vulkan, including when startu
  m.draw();m.select('KDHybrid');assert.match(m.notes.join(' '),/Native Vulkan/);
  const fallback=menu({...native,renderer:'pixi'},{nativeBackend:'vulkan',requested:native});
  assert.match(fallback.notes.join(' '),/Vulkan unavailable. Using PixiJS/);
+});
+test('MSAA skips driver gaps before square SSAA grids, stops at memory limit, then off',async()=>{
+ const running={...defaults,renderer:'native',samples:1};
+ const info={msaaMask:1|2|8,maxSide:16384,aaBytes:288000000,samples:1};
+ const m=menu(running,{info});
+ for(const value of [2,8,'ss2','ss3',1]){
+  await m.click('samples');assert.equal(m.saved.samples,value);
+  if(typeof value==='string'){
+   assert.match(m.row('samples').name,/SSAA/);assert(m.row('portraits').block());
+  }
+ }
+});
+test('grid limits follow profile changes and the driver maximum',async()=>{
+ const running={...defaults,renderer:'native',profile:'battery',samples:'ss8'};
+ const info={msaaMask:1,maxSide:16384,aaBytes:2**30,samples:1,grid:8};
+ const m=menu(running,{info});
+ assert.match(m.notes.join(' '),/64x SSAA/);
+ m.select('Performance');await m.click('profile');
+ assert.equal(m.saved.samples,'ss4');m.select('Graphics');
+ await m.click('samples');assert.equal(m.saved.samples,1);
+ assert.throws(()=>validate({...running,samples:'ss0'}));
+ assert.throws(()=>validate({...running,samples:'ss2.5'}));
+});
+test('BC7 is opt-in with a noise warning, support check and old preference migration',async()=>{
+ const {bc7,...old}={...defaults,samples:'ss2',renderer:'native'};
+ assert.equal(bc7,false);
+ assert.deepEqual(validate(old),{...old,bc7:false});
+ assert.throws(()=>validate({...old,bc7:'false'}));
+ assert(menu().row('bc7').block());
+ for(const nativeBackend of ['dx11','vulkan']){
+  const m=menu({...old,bc7:false},{nativeBackend,info:{bc7Supported:1}});
+  assert.match(m.notes.join(' '),/with this setting you may have improved vram usage but in exchange, image will be noisy/);
+  await m.click('bc7');assert.equal(m.saved.bc7,true);assert.equal(m.saved.samples,'ss2');
+  await m.click('bc7');assert.equal(m.saved.bc7,false);
+  const gpu={nativeBackend,info:{bc7Supported:0}};
+  assert(menu({...old,bc7:false},gpu).row('bc7').block());
+  const restored=menu({...old,bc7:true},gpu);
+  assert.match(restored.notes.join(' '),/BC7 unavailable/);
+  await restored.click('bc7');assert.equal(restored.saved.bc7,false);
+ }
+});
+test('low memory UI preserves older preferences and can be toggled for DX11',async()=>{
+ const {leanUI,...old}={...defaults,renderer:'native',bc7:true,samples:'ss2'};
+ assert.equal(leanUI,true);
+ const current=validate(old);
+ assert.deepEqual(current,{...old,leanUI:true});
+ assert.throws(()=>validate({...old,leanUI:0}));
+ const native=menu(current);native.select('Performance');
+ assert.match(native.row('leanUI').name,/On/);
+ await native.click('leanUI');
+ assert.equal(native.saved.leanUI,false);assert.equal(native.saved.bc7,true);assert.equal(native.saved.samples,'ss2');
+ const pixi=menu();pixi.select('Performance');assert(pixi.row('leanUI').block());
+ const linux=menu(current,{nativeBackend:'vulkan'});linux.select('Performance');assert(!linux.row('leanUI'));
 });

@@ -5,13 +5,13 @@ const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const file=path.join(__dirname,'overlay/app/rusted-kinks/scene.js');
 const source=fs.readFileSync(file,'utf8');
 function runtime(mode='laptop'){
- const box={window:{},kd11Output:{mode},addEventListener(){},fetch(){},
-  document:{createElement(){return {getContext:()=>({fillRect(){}})}}}};
+ const box={window:{},kd11Output:{mode,onRefresh:fn=>{box.refresh=fn}},addEventListener(){},fetch(){},
+  document:{createElement(){return {getContext:()=>({fillRect(){},fillText(){},scale(){},measureText(v){return {width:v.length*8}}})}}}};
  const end=source.lastIndexOf('})();');
  assert(end>0);
  // Expose private functions only in the test VM.
  vm.runInNewContext(source.slice(0,end)+`
- window.lab={Renderer,packedFrame,baseFX,identity,uploads,pages,dirty,flatTargets,currentPlane,planeBox,
+ window.lab={Renderer,upload,send,sampled,pixels,trimLabels,packedFrame,baseFX,identity,uploads,pages,dirty,flatTargets,currentPlane,planeBox,
    active,trim(now,n){clock=n;trimImages(now);return Array.from(release)},
    markPlane(v,crop){planeBoxes.set(v[1],planeBox(v,0,crop))},
    masks(o,base,t){
@@ -23,6 +23,21 @@ function runtime(mode='laptop'){
    encode:()=>Array.from(new Float32Array(encode().buffer)),
    board(renderer){boardCache(0,renderer);return pos},
    stage(renderer){stageCache(0,renderer);return Array.from(stream.subarray(0,pos))},
+   frame(renderer,root,board=false){
+    pos=0;clock++;
+    bind(board?renderer.board:null,2000,1000,true);
+    beginSceneCache(renderer,board);
+    traverse(root,identity,1,[0,0,2000,1000],baseFX,null);
+    const ids=[];
+    for(const entry of uploads){
+     dirty.add(entry.id);ids.push(entry.id);
+     const b=entry.page||entry;b.sent=true;b.dirty=false;
+    }
+    if(board)boardCache(0,renderer);else stageCache(0,renderer);
+    const result={words:Array.from(stream.subarray(0,pos)),ids,release};
+    uploads.clear();dirty.clear();release=[];
+    return result;
+   },
    get queued(){return Array.from(uploads)}
  };`+source.slice(end),box);
  return {...box.window.PIXI,lab:box.window.lab,stats:box.window.KDNative,box};
@@ -222,4 +237,129 @@ test('map reuse depends on map inputs and repaints the previous position',()=>{
  lab.dirty.add(20);assert(map(300));assert.equal(draw()[6],2);
  assert(map(330));const result=draw();
  assert.equal(result[6],2);assert(result[7]<300&&result[9]>458);
+});
+test('persistent scene slots match uncached commands through direct edits and resource churn',()=>{
+ function fixture(disabled){
+  const {lab,Texture,BaseTexture,Sprite,Container,Rectangle,Graphics,filters,stats}=runtime('desktop');
+  stats.noSceneCache=disabled;
+  const renderer={board:new BaseTexture(null,{target:true,width:2000,height:1000})};
+  const root=new Container(),sheet=new BaseTexture({width:2048,height:2048},{scaleMode:0});
+  sheet.gameAtlas=true;
+  const tex=new Texture(sheet,new Rectangle(55,90,50,43));
+  const a=new Sprite(tex),b=new Sprite(Texture.from({width:20,height:32}));
+  const c=new Graphics().beginFill(0xabcdef).drawRect(10,15,32,98);
+  const mask=new Graphics().beginFill(0).drawRect(0,0,80,80);
+  a.x=b.x=10;b.y=24;root.sortableChildren=true;root.addChild(a,b,c);
+  return {root,sheet,tex,a,b,c,mask,filters,stats,render:board=>lab.frame(renderer,root,board)};
+ }
+ const cached=fixture(false),reference=fixture(true);
+ function compare(edit){
+  if(edit){edit(cached);edit(reference)}
+  for(const board of [true,false]){
+   const actual=cached.render(board),expected=reference.render(board);
+   for(const key of ['words','ids','release'])
+    assert.deepEqual(Array.from(actual[key]),Array.from(expected[key]),String(edit)+' '+key);
+  }
+ }
+ for(let n=0;n<5;n++)compare();
+ assert(cached.stats.cache.hits>=12);
+ for(const edit of [
+  x=>x.sheet.update(),x=>x.tex.frame.x++,x=>x.a.anchor.set(.2,.3),
+  x=>x.root.scale.set(.3,.7),x=>x.root.rotation=.1,x=>x.b.position.set(21,7),
+  x=>x.b.alpha=.3,x=>x.a.tint=0xff0088,x=>x.a.blendMode=2,
+  x=>x.c.shapes[0].w++,x=>x.c.shapes[0].x=NaN,x=>x.c.shapes[0].x=1,
+  x=>x.c.lineStyle(2.5,0x123456,.4).arc(55,55,30,0,Math.PI),
+  x=>x.c.shapes[1].rot+=.002,x=>x.c.shapes[3].tint=0,x=>x.c.alpha=.35,
+  x=>x.c.shapes[7].alpha=0,x=>x.c.mask=x.mask,x=>x.c.mask=null,
+  x=>x.a.mask=x.mask,x=>x.mask.x++,x=>x.a.mask=null,
+  x=>x.b.filters=[new x.filters.AdjustmentFilter({gamma:2})],
+  x=>x.b.filters[0].gamma=.7,x=>x.b.filters=null,
+  x=>x.b.visible=false,x=>x.a.zIndex=5,x=>x.b.visible=true,
+  x=>x.a.visible=false,x=>x.a.visible=true,x=>x.b.texture.baseTexture.dispose(),
+  x=>x.tex.packed.page.destroy(),x=>x.sheet.scaleMode=1,x=>x.a.texture=x.b.texture,
+  x=>x.root.removeChild(x.c),x=>x.root.addChildAt(x.c,0),x=>x.b.destroy()
+ ]){compare(edit);compare()}
+ for(let n=0;n<40;n++)compare(x=>x.root.x=n);
+ const before=cached.stats.cache.hits;
+ for(let n=0;n<18;n++)compare();
+ assert(cached.stats.cache.hits>before,'cache warms again after scrolling');
+});
+test('clean screens omit packets until a refresh, bounds change or release',async()=>{
+ const {box,lab,stats,Container}=runtime();
+ let width=512;
+ const packets=[];
+ box.devicePixelRatio=1;box.performance=performance;
+ box.document.getElementById=()=>null;box.document.querySelectorAll=()=>[];
+ box.kd11Output.bounds=()=>{};
+ box.kd11Output.packet=async data=>{packets.push(Array.from(new Float32Array(data.buffer)));return {}};
+ const r=new lab.Renderer({getBoundingClientRect:()=>({x:0,y:0,width,height:256})},{resolution:1});
+ const root=new Container(),frame=async()=>{r.render(root);await new Promise(setImmediate)};
+ await frame();await frame();await frame();
+ assert.equal(packets.length,1);assert.equal(stats.quiet,2);
+ box.refresh();await frame();assert.equal(packets.length,2);assert.equal(packets[1][6],0);
+ width=480;for(let i=0;i<9;i++)await frame();
+ assert.equal(packets.length,3);
+ r.board.sent=true;r.board.dispose();await frame();
+ assert.equal(packets.length,4);assert.deepEqual(packets.at(-1).slice(-3),[2,r.board.id,6]);
+ assert.equal(stats.errors.length,0);
+});
+test('uploads retain order, bypass BC7 for canvases, and draw last on worker fallback',async()=>{
+ const {box,lab,stats}=runtime();
+ class Canvas{getContext(){return {drawImage(){},getImageData:(_,y,w,h)=>({data:new Uint8Array(w*h*4).fill(7)})}}}
+ box.HTMLCanvasElement=Canvas;box.HTMLImageElement=class {};
+ box.document.createElement=()=>new Canvas();
+ box.Worker=class{constructor(){throw Error('test fallback')}};
+ box.createImageBitmap=async()=>{};box.clearTimeout=clearTimeout;
+ box.kd11Output.bc7=true;
+ const image=Object.assign(new box.HTMLImageElement(),{naturalWidth:1024,naturalHeight:1024,complete:true});
+ const entry=(id,source,n)=>lab.upload({id,resource:{source,src:'test.png'},realWidth:n,realHeight:n});
+ const packets=[];
+ box.kd11Output.packet=async data=>{packets.push(data);return {}};
+ await lab.send([entry(2,image,1024),entry(3,new Canvas(),2)],new Uint8Array(new Float32Array([6]).buffer));
+ assert.equal(stats.errors.length,0);assert.equal(stats.workerFallbacks,1);assert.equal(packets.length,2);
+ assert.deepEqual(Array.from(new Float32Array(packets[0].buffer,0,4)),[1,2,1024,1024]);
+ const data=new Float32Array(packets[1].buffer);
+ assert.deepEqual(Array.from(data.slice(0,4)),[13,3,2,2]);assert.equal(data.at(-1),6);
+});
+test('retired labels reuse only matching pixels and drop stale or externally updated entries',()=>{
+ const {Text,lab,stats}=runtime();
+ const label=()=>new Text('Moving text',{fill:0xdddddd});
+ const first=label(),b=first.texture.baseTexture;
+ b.sent=true;first.destroy();
+ assert.equal(b.resource.source,null);
+ const other=new Text('Moving text',{fill:0xffffff});
+ assert.notEqual(other.texture.baseTexture.id,b.id);
+ const second=label(),v=second.texture.baseTexture;
+ assert.equal(v.id,b.id);assert.equal(v.sent,true);assert.equal(stats.labelHits,1);
+ v.update();second.destroy();assert.notEqual(label().texture.baseTexture.id,b.id);
+ const fresh=label(),u=fresh.texture.baseTexture;
+ u.sent=true;fresh.destroy();lab.trim(0,16);lab.trimLabels();
+ assert.notEqual(label().texture.baseTexture.id,u.id);
+ assert.deepEqual(Array.from(lab.trim(0,16)),[b.id,u.id]);
+});
+test('BC7 grows private color slices only, replicating edge texels without changing geometry',()=>{
+ const {Texture,Rectangle,box,lab}=runtime();
+ box.HTMLCanvasElement=class {};
+ box.HTMLImageElement=class {};
+ const img=Object.assign(new box.HTMLImageElement(),{width:1024,height:1024,src:'/TextureAtlas/models/test.webp'});
+ const parent=Texture.from(img).baseTexture;
+ const make=()=>new Texture(parent,new Rectangle(4,5,129,131));
+ const plain=lab.sampled(make());
+ assert.equal(plain.baseTexture.realWidth,129);assert.equal(plain.baseTexture.realHeight,131);
+ box.kd11Output.bc7=true;
+ const t=lab.sampled(make()),b=t.baseTexture;
+ assert.equal(b.realWidth,132);assert.equal(b.realHeight,132);
+ assert.equal(t.width,129);assert.equal(t.height,131);
+ assert.equal(t.frame.width,129);assert.equal(t.frame.height,131);
+ const data=new Uint32Array(132*132);
+ data[130*132+128]=0x10203fff;
+ box.document.createElement=()=>({getContext:()=>({
+  drawImage(...args){assert.deepEqual(args.slice(1),[4,5,129,131,0,0,129,131])},
+  getImageData:()=>({data:new Uint8Array(data.buffer)})
+ })});
+ const entry=lab.upload(b),out=new Uint8Array(entry.size);
+ lab.pixels(entry,out,0);
+ const pixels=new Uint32Array(out.buffer,16);
+ for(let y=130;y<132;y++)for(let x=128;x<132;x++)assert.equal(pixels[y*132+x],0x10203fff);
+ b.exact=true;assert.equal(lab.upload(b).header[0],13);
 });

@@ -15,6 +15,8 @@
 #include <chrono>
 #include "window.hpp"
 #include "packets.hpp"
+#include "../bc7.h"
+#include "../texture-storage.h"
 #include "vert.inc"
 #include "frag.inc"
 namespace {
@@ -33,7 +35,7 @@ constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageSubresourceLayers baseLayer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 constexpr U fallbackId = 0xffffffffu;
-constexpr U setLimit = 16384;
+constexpr U setLimit = 4096;
 // Only optimal-tiling images share a block. Live slots are kept until the
 // command buffer using them completes, including when an ID is replaced.
 struct Block {
@@ -54,12 +56,18 @@ struct Texture {
   VkFramebuffer fb{};
   shared_ptr<Block> block;
   U slot{};
+  uint64_t descriptorEpoch = 0;
+  VkDescriptorSet cached[2]{};
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   U w{}, h{};
   U fullWidth{}, fullHeight{}, left{}, top{};
-  uint64_t saved() const { return uint64_t(fullWidth) * fullHeight * 4 - bytes(); }
-  bool atlas = false;
-  uint64_t bytes() const { return uint64_t(w) * h * 4; }
+  bool compressed = false, solid = false, atlas = false;
+  rk::Channels channels = rk::RGBA;
+  bool packed() const { return compressed || solid || channels != rk::RGBA; }
+  U stride() const { return compressed ? 1 : channels == rk::RGBA ? 4 : channels == rk::GrayAlpha ? 2 : 1; }
+  uint64_t saved() const { return packed() ? 0 : uint64_t(fullWidth) * fullHeight * 4 - bytes(); }
+  uint64_t bytes() const { return solid ? 4 : uint64_t(w) * h * stride(); }
+  uint64_t packedSavings() const { return uint64_t(w) * h * 4 - bytes(); }
   ~Texture() {
     if (fb)
       vkDestroyFramebuffer(device, fb, nullptr);
@@ -93,10 +101,22 @@ struct Slice {
 };
 struct Batch {
   U src = 0, blend = 0, light = 0, fog = 0, count = 0;
-  bool linear = false, masked = false;
+  bool linear = false, masked = false, simple = true;
   VkDescriptorSet set{};
   VkBuffer buffer{};
   VkDeviceSize offset{};
+};
+// One slot can stay in flight while the caller encodes the next packet.
+// All command resources and the images retired by a packet share its fence.
+struct Submission {
+  VkCommandPool commands{};
+  VkCommandBuffer cb{};
+  VkFence rendered{};
+  VkDescriptorPool descriptors{};
+  U sets = 0;
+  bool pending = false;
+  vector<unique_ptr<Texture>> retired;
+  vector<unique_ptr<Storage>> arenas;
 };
 class Renderer {
   VkInstance instance{};
@@ -108,24 +128,26 @@ class Renderer {
   U family = 0;
   WindowVK window;
   bool graphical = false;
-  VkCommandPool commands{};
-  VkCommandBuffer cb{};
-  VkFence rendered{};
+  static constexpr auto bcFormat = VK_FORMAT_BC7_UNORM_BLOCK;
+  static constexpr auto sourceUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  bool bc7 = false, bc7Supported = false;
+  VkImageFormatProperties bcLimits{}, grayLimits{}, pairLimits{};
+  uint64_t bc7BytesSaved = 0, bc7Textures = 0, storageSaved = 0, compactTextures = 0;
+  Submission slot, latest;
+  VkPipeline bound{};
+  uint64_t epoch = 1, descriptorHits = 0, fenceWaits = 0, spriteDraws = 0;
   VkRenderPass pass{};
   VkSampler samplers[2]{};
   VkDescriptorSetLayout setLayout{};
-  VkDescriptorPool descriptors{};
   VkPipelineLayout layout{};
-  VkPipeline pipelines[4]{};
+  VkPipeline pipelines[10]{};
   VkShaderModule shaders[2]{};
   bool recording = false, inPass = false;
   Texture *dest = nullptr;
   VkRect2D region{};
-  U sets = 0;
   Batch batch;
   unordered_map<U, unique_ptr<Texture>> images;
   vector<unique_ptr<Texture>> retired;
-  vector<unique_ptr<Storage>> arenas;
   VkDeviceSize alignment = 256;
   U memoryType(U mask, VkMemoryPropertyFlags flags) const {
     for (U i = 0; i < memory.memoryTypeCount; i++)
@@ -202,19 +224,96 @@ class Renderer {
       di.enabledExtensionCount = 1;
       di.ppEnabledExtensionNames = &swap;
     }
+    // A packed upload can later become a target. Promotion samples its
+    // swizzled view into RGBA8, so only filtering and upload support matter.
+    auto supported = [&](VkFormat format, VkImageFormatProperties &limits) {
+      VkFormatProperties info{};
+      vkGetPhysicalDeviceFormatProperties(physical, format, &info);
+      constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                              VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      return (info.optimalTilingFeatures & needed) == needed &&
+             vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
+                                                      VK_IMAGE_TILING_OPTIMAL, sourceUsage, 0,
+                                                      &limits) == VK_SUCCESS;
+    };
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(physical, &features);
+    bc7Supported = features.textureCompressionBC && supported(bcFormat, bcLimits);
+    if (!supported(VK_FORMAT_R8_UNORM, grayLimits))
+      grayLimits = {};
+    if (!supported(VK_FORMAT_R8G8_UNORM, pairLimits))
+      pairLimits = {};
+    bc7 = bc7 && bc7Supported;
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.textureCompressionBC = bc7;
+    di.pEnabledFeatures = &enabled;
     VK_OK(vkCreateDevice(physical, &di, nullptr, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
     if (graphical)
       window.attach(physical, device, family, queue);
-    VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pool.queueFamilyIndex = family;
-    VK_OK(vkCreateCommandPool(device, &pool, nullptr, &commands));
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ai.commandPool = commands;
-    ai.commandBufferCount = 1;
-    VK_OK(vkAllocateCommandBuffers(device, &ai, &cb));
-    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VK_OK(vkCreateFence(device, &fi, nullptr, &rendered));
+    for (auto *s : {&slot, &latest}) {
+      VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+      pool.queueFamilyIndex = family;
+      VK_OK(vkCreateCommandPool(device, &pool, nullptr, &s->commands));
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+      ai.commandPool = s->commands;
+      ai.commandBufferCount = 1;
+      VK_OK(vkAllocateCommandBuffers(device, &ai, &s->cb));
+      VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      VK_OK(vkCreateFence(device, &fi, nullptr, &s->rendered));
+    }
+  }
+  static constexpr U aaId = 0xfffffffeu; // outside the packet ID range
+  static constexpr auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  VkRenderPass msPass{};
+  VkPipeline msPipelines[8]{};
+  U msaaMask = 1, maxSide = 0, grid = 1, samples = 1, requested = 1;
+  VkDeviceSize aaBytes = 0;
+  void selectAA(U w, U h, U n, U side) {
+    VkImageFormatProperties fmt{};
+    VK_OK(vkGetPhysicalDeviceImageFormatProperties(physical, rgba, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                   usage, 0, &fmt));
+    const auto &limits = props.limits;
+    maxSide = min({fmt.maxExtent.width, fmt.maxExtent.height, limits.maxFramebufferWidth,
+                   limits.maxFramebufferHeight, limits.maxViewportDimensions[0],
+                   limits.maxViewportDimensions[1], U(limits.viewportBoundsRange[1])});
+    msaaMask = fmt.sampleCounts & limits.framebufferColorSampleCounts;
+    VkPhysicalDeviceMaintenance3Properties caps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    properties.pNext = &caps;
+    vkGetPhysicalDeviceProperties2(physical, &properties);
+    U count = 0;
+    VK_OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr));
+    vector<VkExtensionProperties> extensions(count);
+    VK_OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data()));
+    bool budget = any_of(extensions.begin(), extensions.end(), [](const auto &ext) {
+      return strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+    });
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT mem{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    if (budget)
+      mp.pNext = &mem;
+    vkGetPhysicalDeviceMemoryProperties2(physical, &mp);
+    VkDeviceSize available = 0;
+    for (U i = 0; i < memory.memoryHeapCount; i++) {
+      if (!(memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+        continue;
+      const auto bytes =
+          budget ? mem.heapBudget[i] - min(mem.heapBudget[i], mem.heapUsage[i]) : memory.memoryHeaps[i].size;
+      available = max(available, bytes);
+    }
+    aaBytes = min({fmt.maxResourceSize, caps.maxMemoryAllocationSize, available - available / 4});
+    requested = n * side * side;
+    const auto base = VkDeviceSize(w) * h * 4;
+    while (n > 1 && (!(msaaMask & n) || base * n > aaBytes))
+      n /= 2;
+    while (side > 1 && (max(w, h) * side > maxSide || base * side * side > aaBytes))
+      --side;
+    samples = n;
+    grid = side;
   }
   void initPass() {
     VkAttachmentDescription color{};
@@ -235,6 +334,10 @@ class Renderer {
     info.subpassCount = 1;
     info.pSubpasses = &sub;
     VK_OK(vkCreateRenderPass(device, &info, nullptr, &pass));
+    if (samples > 1) {
+      color.samples = VkSampleCountFlagBits(samples);
+      VK_OK(vkCreateRenderPass(device, &info, nullptr, &msPass));
+    }
     VkDescriptorSetLayoutBinding bindings[5]{};
     for (U i = 0; i < 5; i++) {
       bindings[i].binding = i;
@@ -253,7 +356,8 @@ class Renderer {
     pool.maxSets = setLimit;
     pool.poolSizeCount = 2;
     pool.pPoolSizes = sizes;
-    VK_OK(vkCreateDescriptorPool(device, &pool, nullptr, &descriptors));
+    for (auto *s : {&slot, &latest})
+      VK_OK(vkCreateDescriptorPool(device, &pool, nullptr, &s->descriptors));
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.setLayoutCount = 1;
     li.pSetLayouts = &setLayout;
@@ -319,12 +423,37 @@ class Renderer {
     p.pDynamicState = &dynamic;
     p.layout = layout;
     p.renderPass = pass;
-    for (U i = 0; i < 4; i++) {
+    // 0 = full shader, 1 = ordinary sprite, 2 = SSAA resolve.
+    const VkSpecializationMapEntry entries[] = {{0, 0, sizeof(U)}, {1, sizeof(U), sizeof(U)}};
+    U constants[] = {0, grid};
+    const VkSpecializationInfo spec{2, entries, sizeof(constants), constants};
+    stage[1].pSpecializationInfo = &spec;
+    for (U k = 0; k < 8; k++) {
+      U i = k % 4;
+      constants[0] = k / 4;
       blend.srcColorBlendFactor = i == 2 ? VK_BLEND_FACTOR_DST_COLOR : VK_BLEND_FACTOR_ONE;
       blend.dstColorBlendFactor = i == 1   ? VK_BLEND_FACTOR_ONE
                                   : i == 3 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR
                                            : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      VK_OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipelines[i]));
+      p.renderPass = pass;
+      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+      VK_OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipelines[k]));
+      if (msPass) {
+        p.renderPass = msPass;
+        ms.rasterizationSamples = VkSampleCountFlagBits(samples);
+        VK_OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &msPipelines[k]));
+      }
+    }
+    // Raw copy into a writable RGBA8 target. Sampling applies the image
+    // swizzle and expands one-pixel solid textures without a GPU readback.
+    p.renderPass = pass;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    blend.blendEnable = VK_FALSE;
+    constants[0] = 1;
+    VK_OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipelines[9]));
+    if (grid > 1) {
+      constants[0] = 2;
+      VK_OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipelines[8]));
     }
   }
 
@@ -376,7 +505,8 @@ class Renderer {
     VK_OK(vkBindImageMemory(device, t.image, t.block->memory, stride * t.slot));
   }
   Slice reserve(VkDeviceSize n, VkDeviceSize align = 16) {
-    for (auto &a : arenas) {
+    begin();
+    for (auto &a : slot.arenas) {
       const auto offset = (a->used + align - 1) & ~(align - 1);
       if (offset + n > a->capacity)
         continue;
@@ -385,7 +515,7 @@ class Renderer {
     }
     auto a = make_unique<Storage>();
     a->device = device;
-    a->capacity = max<VkDeviceSize>(n, 2 * 1024 * 1024);
+    a->capacity = max<VkDeviceSize>(n, 1024 * 1024);
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = a->capacity;
     info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -404,15 +534,17 @@ class Renderer {
     a->ptr = static_cast<unsigned char *>(ptr);
     a->used = n;
     Slice result{a->buffer, 0, a->ptr};
-    arenas.push_back(move(a));
+    slot.arenas.push_back(move(a));
     return result;
   }
   void begin() {
     if (recording)
       return;
+    recycle(slot, true);
+    bound = VK_NULL_HANDLE;
     VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK_OK(vkBeginCommandBuffer(cb, &b));
+    VK_OK(vkBeginCommandBuffer(slot.cb, &b));
     recording = true;
   }
   void transition(Texture &t, VkImageLayout next) {
@@ -427,12 +559,14 @@ class Renderer {
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     b.srcAccessMask = t.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : b.dstAccessMask;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
-                         nullptr, 0, nullptr, 1, &b);
+    vkCmdPipelineBarrier(slot.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &b);
     t.layout = next;
   }
-  Texture &create(U id, U w, U h, bool clear) {
-    ensure(w && h && max(w, h) <= min(8192u, props.limits.maxImageDimension2D), "Invalid Vulkan image size");
+  Texture &create(U id, U w, U h, bool clear, bool compressed = false, rk::Channels channels = rk::RGBA,
+                  bool solid = false) {
+    ensure(w && h && max(w, h) <= (id == aaId ? maxSide : min(8192u, props.limits.maxImageDimension2D)),
+           "Invalid Vulkan image size");
     erase(id);
     auto t = make_unique<Texture>();
     t->device = device;
@@ -440,28 +574,46 @@ class Renderer {
     t->h = t->fullHeight = h;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = rgba;
-    info.extent = {w, h, 1};
+    t->compressed = compressed;
+    t->channels = channels;
+    t->solid = solid;
+    info.format = compressed                  ? bcFormat
+                  : channels == rk::RGBA      ? rgba
+                  : channels == rk::GrayAlpha ? VK_FORMAT_R8G8_UNORM
+                                              : VK_FORMAT_R8_UNORM;
+    info.extent = {solid ? 1u : w, solid ? 1u : h, 1};
     info.mipLevels = info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.samples = id == aaId ? VkSampleCountFlagBits(samples) : VK_SAMPLE_COUNT_1_BIT;
+    info.usage = t->packed() ? sourceUsage : usage;
     VK_OK(vkCreateImage(device, &info, nullptr, &t->image));
     bind(*t);
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = t->image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = rgba;
+    vi.format = info.format;
     vi.subresourceRange = whole;
+    if (channels == rk::BlackAlpha)
+      vi.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                       VK_COMPONENT_SWIZZLE_R};
+    else if (channels != rk::RGBA)
+      vi.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                       channels == rk::GrayAlpha ? VK_COMPONENT_SWIZZLE_G : VK_COMPONENT_SWIZZLE_ONE};
     VK_OK(vkCreateImageView(device, &vi, nullptr, &t->view));
-    textureBytes += t->bytes();
+    textureBytes += t->bytes() * U(info.samples);
+    if (compressed) {
+      bc7BytesSaved += t->packedSavings();
+      bc7Textures++;
+    } else if (t->packed()) {
+      storageSaved += t->packedSavings();
+      compactTextures++;
+    }
     auto &result = *t;
     images[id] = move(t);
     if (clear) {
       transition(result, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
       VkClearColorValue color{};
-      color.float32[3] = id ? 0.f : 1.f;
-      vkCmdClearColorImage(cb, result.image, result.layout, &color, 1, &whole);
+      color.float32[3] = id && id != aaId ? 0.f : 1.f;
+      vkCmdClearColorImage(slot.cb, result.image, result.layout, &color, 1, &whole);
     }
     return result;
   }
@@ -472,7 +624,7 @@ class Renderer {
     return *it->second;
   }
   void copy(Texture &t, U x, U y, U w, U h, const void *pixels) {
-    const auto bytes = VkDeviceSize(w) * h * 4;
+    const auto bytes = VkDeviceSize(w) * h * t.stride();
     auto s = reserve(bytes);
     memcpy(s.ptr, pixels, bytes);
     transition(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -481,17 +633,24 @@ class Renderer {
     c.imageSubresource = baseLayer;
     c.imageOffset = {int(x), int(y), 0};
     c.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(cb, s.buffer, t.image, t.layout, 1, &c);
+    vkCmdCopyBufferToImage(slot.cb, s.buffer, t.image, t.layout, 1, &c);
     transition(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     uploads++;
   }
   void flush() {
     if (!batch.count)
       return;
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[batch.blend]);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &batch.set, 0, nullptr);
-    vkCmdBindVertexBuffers(cb, 0, 1, &batch.buffer, &batch.offset);
-    vkCmdDraw(cb, 4, batch.count, 0, 0);
+    const U index = batch.blend >= 4 ? batch.blend + 4 : batch.blend + (batch.simple ? 4 : 0);
+    auto selected = (screen && msPass ? msPipelines : pipelines)[index];
+    if (batch.simple && batch.blend < 4)
+      spriteDraws++;
+    if (bound != selected) {
+      vkCmdBindPipeline(slot.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, selected);
+      bound = selected;
+    }
+    vkCmdBindDescriptorSets(slot.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &batch.set, 0, nullptr);
+    vkCmdBindVertexBuffers(slot.cb, 0, 1, &batch.buffer, &batch.offset);
+    vkCmdDraw(slot.cb, 4, batch.count, 0, 0);
     draws++;
     batch = {};
   }
@@ -499,41 +658,101 @@ class Renderer {
     if (!inPass)
       return;
     flush();
-    vkCmdEndRenderPass(cb);
+    vkCmdEndRenderPass(slot.cb);
     inPass = false;
-    if (!screen)
+    if (!screen) {
       transition(*dest, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      return;
+    }
+    if (samples > 1) {
+      auto &out = get(0);
+      transition(*dest, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      VkImageResolve copy{};
+      copy.srcSubresource = copy.dstSubresource = baseLayer;
+      copy.srcOffset = copy.dstOffset = {region.offset.x, region.offset.y, 0};
+      copy.extent = {region.extent.width, region.extent.height, 1};
+      vkCmdResolveImage(slot.cb, dest->image, dest->layout, out.image, out.layout, 1, &copy);
+    } else if (grid > 1) {
+      // Resolve just the changed rectangle into the retained 1:1 output.
+      auto saved = region;
+      auto *source = dest;
+      transition(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      dest = &get(0);
+      screen = false;
+      region = {{saved.offset.x / int(grid), saved.offset.y / int(grid)},
+                {saved.extent.width / grid, saved.extent.height / grid}};
+      float quad[28] = {0, 0, 1, 0, 0, 1, 1, 1};
+      quad[22] = float(grid);
+      quad[23] = -3;
+      U ids[4]{};
+      float maps[64]{};
+      draw(aaId, 4, false, 0, 0, ids, maps, quad);
+      flush();
+      vkCmdEndRenderPass(slot.cb);
+      inPass = false;
+      dest = source;
+      screen = true;
+      region = saved;
+    }
+  }
+  // Readback is the only path that must see the data immediately. A full
+  // ring waits only for its oldest entry. Submissions are queue-ordered and
+  // transitions synchronize image reads and writes between command buffers.
+  void recycle(Submission &s, bool wait, bool keepReadback = false) {
+    if (!s.pending)
+      return;
+    auto status = vkGetFenceStatus(device, s.rendered);
+    if (status == VK_NOT_READY) {
+      if (!wait)
+        return;
+      fenceWaits++;
+      VK_OK(vkWaitForFences(device, 1, &s.rendered, VK_TRUE, UINT64_MAX));
+    } else
+      VK_OK(status);
+    s.pending = false;
+    VK_OK(vkResetFences(device, 1, &s.rendered));
+    VK_OK(vkResetCommandPool(device, s.commands, 0));
+    if (s.sets)
+      VK_OK(vkResetDescriptorPool(device, s.descriptors, 0));
+    s.sets = 0;
+    s.retired.clear();
+    for (auto &a : s.arenas)
+      a->used = 0;
+    if (!keepReadback)
+      trim(s);
   }
   void finish(Texture *output = nullptr) {
     endPass();
     if (recording) {
-      VK_OK(vkEndCommandBuffer(cb));
+      VK_OK(vkEndCommandBuffer(slot.cb));
       VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
       info.commandBufferCount = 1;
-      info.pCommandBuffers = &cb;
-      VK_OK(vkQueueSubmit(queue, 1, &info, rendered));
-      // Acquire the swapchain image in parallel with rendering. Only wait
-      // for this packet before reusing its mapped storage and descriptors.
+      info.pCommandBuffers = &slot.cb;
+      VK_OK(vkQueueSubmit(queue, 1, &info, slot.rendered));
+      slot.pending = true;
+      slot.retired.swap(retired);
+      swap(slot, latest);
+      ++submissions;
+      ++epoch;
+      recording = false;
       if (output)
         dirty = !window.show(output->image, output->w, output->h);
-      VK_OK(vkWaitForFences(device, 1, &rendered, VK_TRUE, UINT64_MAX));
-      VK_OK(vkResetFences(device, 1, &rendered));
-      submissions++;
-      VK_OK(vkResetCommandPool(device, commands, 0));
-      if (sets)
-        VK_OK(vkResetDescriptorPool(device, descriptors, 0));
-      sets = 0;
-      recording = false;
-      for (auto &a : arenas)
-        a->used = 0;
+    } else if (!retired.empty()) {
+      // A release-only packet has no fence. Its images can still be in use
+      // by either in-flight buffer, so release them after the newest fence.
+      if (latest.pending)
+        for (auto &t : retired)
+          latest.retired.push_back(move(t));
+      retired.clear();
     }
-    retired.clear();
   }
-  void trim() {
+  void trim(Submission &s) {
+    auto &arenas = s.arenas;
     VkDeviceSize kept = 0;
     arenas.erase(remove_if(arenas.begin(), arenas.end(),
                            [&](auto &a) {
-                             if (kept + a->capacity > 8 * 1024 * 1024)
+                             if (kept + a->capacity > 4 * 1024 * 1024)
                                return true;
                              kept += a->capacity;
                              return false;
@@ -547,7 +766,7 @@ class Renderer {
     ensure(dest, "Missing Vulkan render target");
     if (!dest->fb) {
       VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-      fi.renderPass = pass;
+      fi.renderPass = screen && msPass ? msPass : pass;
       fi.attachmentCount = 1;
       fi.pAttachments = &dest->view;
       fi.width = dest->w;
@@ -558,15 +777,15 @@ class Renderer {
     transition(*dest, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderPassBeginInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     ri.framebuffer = dest->fb;
-    ri.renderPass = pass;
+    ri.renderPass = screen && msPass ? msPass : pass;
     ri.renderArea = region;
-    vkCmdBeginRenderPass(cb, &ri, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBeginRenderPass(slot.cb, &ri, VK_SUBPASS_CONTENTS_INLINE);
     // Offset by whole texels. Shader clipping and mask transforms remain in
     // the original normalized coordinates, including for cropped portraits.
     VkViewport vp{
         -float(dest->left), -float(dest->top), float(dest->fullWidth), float(dest->fullHeight), 0, 1};
-    vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &region);
+    vkCmdSetViewport(slot.cb, 0, 1, &vp);
+    vkCmdSetScissor(slot.cb, 0, 1, &region);
     inPass = true;
     if (screen)
       dirty = true;
@@ -579,12 +798,30 @@ class Renderer {
     d.light = light;
     d.fog = fog;
     d.masked = bool(masks[0]);
+    // A source-only descriptor can be reused across layers, blend modes
+    // and dirty rectangles, but must never outlive the current pool epoch.
+    Texture *reusable = nullptr;
+    if (!d.masked && !light && !fog) {
+      reusable = &get(src);
+      ensure(reusable->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "Texture is not readable");
+      if (reusable->descriptorEpoch != epoch) {
+        reusable->descriptorEpoch = epoch;
+        reusable->cached[0] = reusable->cached[1] = VK_NULL_HANDLE;
+      }
+      if (auto cached = reusable->cached[linear]) {
+        descriptorHits++;
+        d.set = cached;
+        return;
+      }
+    }
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc.descriptorPool = descriptors;
+    alloc.descriptorPool = slot.descriptors;
     alloc.descriptorSetCount = 1;
     alloc.pSetLayouts = &setLayout;
     VK_OK(vkAllocateDescriptorSets(device, &alloc, &d.set));
-    sets++;
+    slot.sets++;
+    if (reusable)
+      reusable->cached[linear] = d.set;
     const U ids[] = {src, light, fog, masks[0], masks[1], masks[2], masks[3]};
     VkDescriptorImageInfo views[7]{};
     for (U i = 0; i < 7; i++) {
@@ -614,12 +851,16 @@ class Renderer {
   }
 
 public:
-  void init(U parent, U w, U h) {
+  void init(U parent, U w, U h, U n, U side, bool useBC7) {
+    bc7 = useBC7;
     ensure(w && h && max(w, h) <= 8192, "Invalid Vulkan resolution");
     initDevice(parent, w, h);
+    selectAA(w, h, n, side);
     initPass();
     initPipelines();
     create(0, w, h, true);
+    if (grid > 1 || samples > 1)
+      create(aaId, w * grid, h * grid, true);
     U pixel = 0;
     upload(fallbackId, 1, 1, &pixel);
     finish();
@@ -629,15 +870,23 @@ public:
     if (device)
       vkDeviceWaitIdle(device);
     window.close();
-    if (rendered)
-      vkDestroyFence(device, rendered, nullptr);
-    if (commands)
-      vkDestroyCommandPool(device, commands, nullptr);
-    if (descriptors)
-      vkDestroyDescriptorPool(device, descriptors, nullptr);
+    for (auto *s : {&slot, &latest}) {
+      if (s->rendered)
+        vkDestroyFence(device, s->rendered, nullptr);
+      if (s->commands)
+        vkDestroyCommandPool(device, s->commands, nullptr);
+      if (s->descriptors)
+        vkDestroyDescriptorPool(device, s->descriptors, nullptr);
+      s->retired.clear();
+      s->arenas.clear();
+    }
     images.clear();
     retired.clear();
-    arenas.clear();
+    for (auto p : msPipelines)
+      if (p)
+        vkDestroyPipeline(device, p, nullptr);
+    if (msPass)
+      vkDestroyRenderPass(device, msPass, nullptr);
     for (auto p : pipelines)
       if (p)
         vkDestroyPipeline(device, p, nullptr);
@@ -666,17 +915,40 @@ public:
     flush();
     textureBytes -= i->second->bytes();
     compactBytes -= i->second->saved();
+    if (i->second->compressed) {
+      bc7BytesSaved -= i->second->packedSavings();
+      bc7Textures--;
+    } else if (i->second->packed()) {
+      storageSaved -= i->second->packedSavings();
+      compactTextures--;
+    }
     retired.push_back(move(i->second));
     images.erase(i);
   }
-  void upload(U id, U w, U h, const void *pixels) {
+  void upload(U id, U w, U h, const void *pixels, bool dynamic = false) {
     endPass();
     auto it = images.find(id);
-    auto &t = it != images.end() && !it->second->atlas && !it->second->saved() && it->second->w == w &&
-                      it->second->h == h
-                  ? *it->second
-                  : create(id, w, h, false);
-    copy(t, 0, 0, w, h, pixels);
+    auto fits = [&](const VkImageFormatProperties &limits, U stride) {
+      return w <= limits.maxExtent.width && h <= limits.maxExtent.height &&
+             uint64_t(w) * h * stride <= limits.maxResourceSize;
+    };
+    auto packed = rk::packUpload(pixels, size_t(w) * h);
+    bool compress = false;
+    if (packed.channels != rk::RGBA) {
+      bool pair = packed.channels == rk::GrayAlpha;
+      if (!fits(pair ? pairLimits : grayLimits, pair ? 2 : 1))
+        packed = {};
+    } else if (!packed.solid && bc7 && !dynamic && fits(bcLimits, 1)) {
+      compress = rkbc7::encode(w, h, pixels, packed.data);
+      if (compress)
+        ensure(packed.data.size() == size_t(w) * h, "Invalid BC7 payload");
+    }
+    const bool reuse = it != images.end() && !it->second->atlas && !it->second->saved() &&
+                       it->second->w == w && it->second->h == h && it->second->compressed == compress &&
+                       it->second->channels == packed.channels && it->second->solid == packed.solid;
+    auto &t = reuse ? *it->second : create(id, w, h, false, compress, packed.channels, packed.solid);
+    copy(t, 0, 0, t.solid ? 1u : w, t.solid ? 1u : h,
+         compress || packed.channels != rk::RGBA ? packed.data.data() : pixels);
   }
   void page(U id, U x, U y, U w, U h, const void *pixels) {
     endPass();
@@ -692,7 +964,28 @@ public:
     screen = id == 0;
     if (id && (!images.count(id) || get(id).w != cw || get(id).h != ch))
       create(id, cw, ch, true);
-    dest = &get(id);
+    if (id && get(id).packed()) {
+      if (clear)
+        create(id, cw, ch, false);
+      else {
+        // Sample at exact texel centers without blending, tint or alpha
+        // conversion. Preserve the source until its submission is complete.
+        constexpr U promotedId = 0xfffffffdu;
+        dest = &create(promotedId, cw, ch, false);
+        region = {{0, 0}, {cw, ch}};
+        float quad[28] = {0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1};
+        U ids[4]{};
+        float maps[64]{};
+        draw(id, 5, false, 0, 0, ids, maps, quad);
+        endPass();
+        dest = nullptr;
+        erase(id);
+        auto promoted = images.extract(promotedId);
+        promoted.key() = id;
+        images.insert(move(promoted));
+      }
+    }
+    dest = &get(screen && (grid > 1 || samples > 1) ? aaId : id);
     ensure(!dest->atlas, "Cannot render into an atlas");
     if (id) {
       compactBytes -= dest->saved();
@@ -704,8 +997,9 @@ public:
     }
     region = {{0, 0}, {dest->w, dest->h}};
     if (rect) {
-      ensure(rect[2] <= dest->w && rect[3] <= dest->h, "Dirty region outside Vulkan screen");
-      region = {{int(rect[0]), int(rect[1])}, {U(rect[2] - rect[0]), U(rect[3] - rect[1])}};
+      ensure(rect[2] <= get(0).w && rect[3] <= get(0).h, "Dirty region outside Vulkan screen");
+      region = {{int(rect[0] * grid), int(rect[1] * grid)},
+                {U(rect[2] - rect[0]) * grid, U(rect[3] - rect[1]) * grid}};
       partials++;
     }
     if (clear) {
@@ -714,7 +1008,7 @@ public:
       a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       a.clearValue.color.float32[3] = id ? 0.f : 1.f;
       VkClearRect r{region, 0, 1};
-      vkCmdClearAttachments(cb, 1, &a, 1, &r);
+      vkCmdClearAttachments(slot.cb, 1, &a, 1, &r);
     } else if (id && !dest->fb)
       transition(*dest, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   }
@@ -739,7 +1033,7 @@ public:
     if (batch.count && (batch.masked || masks[0] || batch.src != src || batch.blend != blend ||
                         batch.linear != linear || batch.light != light || batch.fog != fog))
       flush();
-    if (!batch.count && sets == setLimit)
+    if (!batch.count && slot.sets == setLimit)
       finish();
     beginPass();
     // Consecutive quads with identical texture state share a descriptor set
@@ -747,6 +1041,8 @@ public:
     constexpr VkDeviceSize bytes = 28 * sizeof(float);
     if (!batch.count)
       configure(src, blend, linear, light, fog, masks, maps);
+    batch.simple = batch.simple && !masks[0] && !light && !fog && v[16] == 0 && v[17] == 0 && v[18] == 1 &&
+                   v[19] == 1 && !v[21] && v[22] == 1 && !v[24] && v[25] == 1 && v[26] == 1 && v[27] == 1;
     auto s = reserve(bytes);
     if (batch.count && (s.buffer != batch.buffer || s.offset != batch.offset + bytes * batch.count)) {
       auto previous = batch;
@@ -785,7 +1081,6 @@ public:
     auto start = chrono::steady_clock::now();
     decode(*this, p, words);
     finish();
-    trim();
     dest = nullptr;
     submitMs += chrono::duration<double, milli>(chrono::steady_clock::now() - start).count();
   }
@@ -804,13 +1099,19 @@ public:
     c.bufferOffset = s.offset;
     c.imageExtent = {t.w, t.h, 1};
     c.imageSubresource = baseLayer;
-    vkCmdCopyImageToBuffer(cb, t.image, t.layout, s.buffer, 1, &c);
+    vkCmdCopyImageToBuffer(slot.cb, t.image, t.layout, s.buffer, 1, &c);
     finish();
+    recycle(latest, true, true);
     napi_value result;
     ensure(napi_create_buffer_copy(env, bytes, s.ptr, nullptr, &result) == napi_ok,
            "Cannot read Vulkan frame");
-    trim();
+    trim(latest);
     return result;
+  }
+  U pending() {
+    recycle(slot, false);
+    recycle(latest, false);
+    return U(slot.pending) + U(latest.pending);
   }
   napi_value stats(napi_env env) {
     napi_value out;
@@ -823,15 +1124,27 @@ public:
     stat("frames", frames);
     stat("draws", draws);
     stat("quads", quads);
-    stat("pending", 0);
-    stat("samples", 1);
-    stat("requestedSamples", 1);
-    stat("grid", 1);
-    stat("effectiveSamples", 1);
+    stat("pending", pending());
+    stat("descriptorHits", descriptorHits);
+    stat("fenceWaits", fenceWaits);
+    stat("spriteDraws", spriteDraws);
+    stat("samples", samples);
+    stat("grid", grid);
+    stat("requestedSamples", requested);
+    stat("effectiveSamples", samples * grid * grid);
+    stat("msaaMask", msaaMask);
+    stat("aaBytes", double(aaBytes));
+    stat("maxSide", maxSide);
     stat("portraitAA", 0);
     stat("unchanged", unchanged);
     stat("textureBytes", textureBytes);
     stat("uploads", uploads);
+    stat("bc7", bc7);
+    stat("bc7Supported", bc7Supported);
+    stat("bc7BytesSaved", bc7BytesSaved);
+    stat("bc7Textures", bc7Textures);
+    stat("storageSaved", storageSaved);
+    stat("compactTextures", compactTextures);
     stat("submitMs", submitMs);
     stat("dirtyRects", partials);
     stat("submissions", submissions);
@@ -840,8 +1153,9 @@ public:
     for (auto &i : blocks)
       if (auto b = i.lock())
         allocated += b->live.size() * b->stride;
-    for (auto &a : arenas)
-      staging += a->capacity;
+    for (auto *s : {&slot, &latest})
+      for (auto &a : s->arenas)
+        staging += a->capacity;
     stat("imageMemory", allocated);
     stat("stagingMemory", staging);
     napi_value name;
@@ -873,12 +1187,15 @@ napi_value dispatch(napi_env env, napi_callback_info info) {
       return result;
     }
     if (op == 0) {
-      ensure(!e && (len == 16 || len == 24), "Invalid Vulkan initialization");
-      U init[6]{};
+      ensure(!e && (len == 16 || len == 24 || len == 32 || len == 36), "Invalid Vulkan initialization");
+      U init[9]{};
       memcpy(init, data, len);
-      ensure(!init[1] && init[4] <= 1 && !init[5], "Invalid XID or unsupported Vulkan AA");
+      U nSamples = init[4] ? init[4] : 1, side = len >= 32 ? init[7] : 1;
+      ensure(!init[1] && !init[5] && !init[6] && init[8] <= 1 && nSamples <= 64 &&
+                 !(nSamples & (nSamples - 1)) && side >= 1 && side <= 32 && (side == 1 || nSamples == 1),
+             "Invalid XID or unsupported Vulkan AA");
       e = make_unique<Renderer>();
-      e->init(init[0], init[2], init[3]);
+      e->init(init[0], init[2], init[3], nSamples, side, init[8] != 0);
     }
     ensure(bool(e), "Vulkan renderer has not started");
     switch (op) {
@@ -909,7 +1226,7 @@ napi_value dispatch(napi_env env, napi_callback_info info) {
       e->refresh();
       break;
     case 8:
-      napi_create_uint32(env, 0, &result);
+      napi_create_uint32(env, e->pending(), &result);
       return result;
     default:
       throw runtime_error("Unknown Vulkan operation");

@@ -4,7 +4,7 @@
 'use strict';
 
 const outputScale=kd11Output.mode==='desktop'?2:1;
-const diag=window.KDNative={errors:[],misses:[],filters:{},stats:{},skipped:0,stage:0,ms:0,bytes:0};
+const diag=window.KDNative={errors:[],misses:[],filters:{},stats:{},quiet:0,workerUploads:0,workerFallbacks:0,skipped:0,stage:0,ms:0,bytes:0};
 diag.power=kd11Output.mode;
 const error=e=>{if(diag.errors.length<8)diag.errors.push(String(e?.stack||e).slice(0,750));};
 addEventListener('error',e=>error(e.error||e.message));addEventListener('unhandledrejection',e=>error(e.reason));
@@ -63,7 +63,7 @@ class BaseTexture{
  setSize(w,h){this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0}
  update(){this.dirty=true;this.revision=(this.revision||0)+1}
  dispose(){if(this.sent){release.push(this.id);active.delete(this);this.sent=false}}
- destroy(){this.dispose();this.destroyed=true;this.valid=false;this.resource.source=null}
+ destroy(){if(this.labelKey)retireLabel(this);this.dispose();this.destroyed=true;this.valid=false;this.resource.source=null}
 }
 class Texture{
  constructor(base,frame,orig,trim,rotate=0){
@@ -295,11 +295,47 @@ function metrics(value,s){
  const widths=lines.map(v=>measure.measureText(v).width),lh=s.lineHeight||Math.ceil(size*1.16),pad=s.strokeThickness||0;
  return {width:Math.max(1,Math.ceil(Math.max(0,...widths)+pad)),height:Math.ceil(lh*lines.length+pad),font,lines,lineHeight:lh,lineWidths:widths};
 }
+// KD recreates floating labels as they move. Transfer the canvas and its
+// resident texture only after the old label is destroyed. Live sprites never
+// share a writable canvas. Release old entries through the normal command FIFO.
+const labels=new Map();
+let labelBytes=0;
+function trimLabels(all=false){
+ for(const [key,v] of labels){
+  if(!all&&labels.size<=32&&labelBytes<=1048576&&clock-v.frame<=12)break;
+  labels.delete(key);labelBytes-=v.size;release.push(v.id);
+ }
+}
+for(const event of ['loading','loadingdone','loadingerror'])
+ document.fonts?.addEventListener?.(event,()=>trimLabels(true));
+function retireLabel(b){
+ if(!b.sent||b.dirty||b.revision||!b.labelKey||labels.has(b.labelKey)||uploads.has(b)||
+    b.resource.source?.width!==b.realWidth||b.resource.source.height!==b.realHeight)return;
+ const size=b.realWidth*b.realHeight*4;
+ if(size>262144)return;
+ labels.set(b.labelKey,{id:b.id,canvas:b.resource.source,frame:clock,size});
+ labelBytes+=size;b.sent=false;active.delete(b);trimLabels();
+}
+function reuseLabel(key){
+ const v=labels.get(key);
+ if(!v)return;
+ labels.delete(key);labelBytes-=v.size;
+ const t=Texture.from(v.canvas,{resolution:2,scaleMode:1}),b=t.baseTexture;
+ b.id=b.uid=v.id;b.sent=true;b.used=clock;b.labelKey=key;active.add(b);
+ diag.labelHits=(diag.labelHits||0)+1;
+ return t;
+}
 class Text extends Sprite{
  constructor(text,style={}){super();this.style=style;this.text=text}
  set text(v){
   if(this.value===v)return;
   this.value=v;const s=this.style,b=metrics(v,s),scale=2;
+  const key=b.width*b.height<=16384&&document.fonts?.status!=='loading'?
+   JSON.stringify([b.font,b.width,b.height,b.lines,b.lineWidths,b.lineHeight,s.strokeThickness||0,
+    s.align,css(s.fill??0),css(s.stroke)]):null;
+  if(this.texture!==Texture.EMPTY)this.texture.destroy(true);
+  const prior=key&&reuseLabel(key);
+  if(prior){this.texture=prior;return}
   const c=canvas(Math.min(8192,b.width*scale),Math.min(4096,b.height*scale)),g=c.getContext('2d',{willReadFrequently:true});
   g.scale(scale,scale);g.font=b.font;g.textBaseline='middle';g.fillStyle=css(s.fill??0);g.strokeStyle=css(s.stroke);g.lineJoin='round';g.lineWidth=s.strokeThickness||1;
   for(let i=0;i<b.lines.length;i++){
@@ -307,8 +343,8 @@ class Text extends Sprite{
    const y=(b.height-b.lines.length*b.lineHeight)/2+(i+.5)*b.lineHeight;
    if(s.strokeThickness)g.strokeText(b.lines[i],x,y);g.fillText(b.lines[i],x,y);
   }
-  if(this.texture!==Texture.EMPTY)this.texture.destroy(true);
   this.texture=Texture.from(c,{resolution:scale,scaleMode:1});
+  this.texture.baseTexture.labelKey=key;
  }
  get text(){return this.value}
  destroy(o){if(!this.destroyed)this.texture.destroy(true);super.destroy(o)}
@@ -339,17 +375,70 @@ function effects(list,parent){
 // A stream contains target binds, compact instanced quads, releases and a final present.
 // Upload buffers are sent separately and in order before a frame referencing them.
 let stream=new Float32Array(65536),pos=0;
-function reserve(n){if(pos+n>stream.length){const s=new Float32Array(stream.length*2);s.set(stream);stream=s}}
+function reserve(n){if(pos+n>stream.length){const s=new Float32Array(Math.max(stream.length*2,pos+n));s.set(stream);stream=s}}
 function bind(b,w,h,clear){
  reserve(7);stream[pos++]=3;stream[pos++]=b?.id||0;stream[pos++]=w;stream[pos++]=h;
  stream[pos++]=b?.realWidth||0;stream[pos++]=b?.realHeight||0;stream[pos++]=+clear;
  if(b){dirty.add(b.id);b.sent=true;active.add(b);b.used=clock}
 }
-function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotate=0,corners=null,atlasTexture=null){
+// Reuse the previous command stream by submission slot. Hold only numbers,
+// never sprites or textures. A mod can change any public property directly,
+// so sort, cull, apply transforms and check texture residency on every visit.
+// Cycles through the screen and map use independent sets of keys.
+// Keep full precision for inputs to corner and colour calculations. UVs
+// and clips go directly to the GPU, so the prior float32 values suffice.
+const scenes=new WeakMap(),keySize=8;
+let scene;
+function beginSceneCache(renderer,board){
+ const last=board?renderer.lastBoard:renderer.last;
+ const offset=board?7:0;
+ if(!last||diag.noSceneCache||diag.forceFull){
+  scenes.delete(renderer);
+  scene=null;return;
+ }
+ let pair=scenes.get(renderer);
+ if(!pair){pair={};scenes.set(renderer,pair)}
+ const slot=board?'map':'stage',n=(last.length-offset)/34;
+ scene=pair[slot];
+ // Bound the extra storage under large modded scenes. The remaining quads
+ // continue through the ordinary encoder.
+ const count=Math.min(n,4096);
+ if(!scene||scene.flags.length<count){
+  const size=Math.ceil(count/128)*128;
+  scene=pair[slot]={keys:new Float64Array(size*keySize),flags:new Uint8Array(size),cold:0,skip:0};
+ }
+ if(scene.skip>0){
+  if(!--scene.skip)scene.flags.fill(0);
+  scene=null;return;
+ }
+ scene.reusedWords=0;
+ scene.flags.fill(0,count);
+ scene.start=pos;scene.end=pos+count*34;
+ reserve(count*34);
+ stream.set(last.subarray(offset,offset+count*34),pos);
+}
+function endSceneCache(){
+ const result=scene;scene=null;
+ if(result){
+  // During camera movement most positions can change every frame.
+  // Stop copying and recording until the scene has had a chance to settle.
+  const stale=result.reusedWords<(result.end-result.start)/8;
+  result.cold=stale?result.cold+1:0;
+  if(result.cold>=3){result.cold=0;result.skip=12}
+ }
+ return result;
+}
+function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,shape=null,light=0,fog=0,rotate=0,corners=null,atlasTexture=null){
+ // Keep fractional shape coordinates inside the encoder. Passing the numbers
+ // through two JS calls boxed each segment of every arc, even on cache hits.
+ if(shape){
+  x=shape.x;y=shape.y;w=shape.w;h=shape.h;tint=shape.tint;alpha*=shape.alpha;
+ }
  if(!b.valid||!w||!h||alpha<=0)return;
  let ax=m.a*x+m.c*y+m.tx,ay=m.b*x+m.d*y+m.ty;
  let bx=m.a*w,by=m.b*w,cx=m.c*h,cy=m.d*h;
- if(rot){
+ if(shape&&shape.rot){
+  const rot=shape.rot;
   const co=Math.cos(rot),si=Math.sin(rot);
   bx=(m.a*co+m.c*si)*w;by=(m.b*co+m.d*si)*w;cx=(m.c*co-m.a*si)*h;cy=(m.d*co-m.b*si)*h;
  }
@@ -367,6 +456,25 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotat
  const part=atlasTexture&&packedFrame(atlasTexture,b,bx,by,cx,cy);
  if(part){part.page.used=clock;rotate=part.offset}
  else{b.used=clock;if(!b.framebuffer&&(!b.sent||b.dirty))uploads.add(b)}
+ if(scene&&pos<scene.end){
+  if(!corners&&!light&&!fog&&fx===baseFX&&typeof tint==='number'&&!(o instanceof SimplePlane)){
+   const id=part?part.id:b.id;
+   const n=(pos-scene.start)/34,i=n*keySize,keys=scene.keys;
+   if(scene.flags[n]&&stream[pos+1]===id&&stream[pos+2]===((o.blendMode||0)&3)&&
+      stream[pos+3]===(b.scaleMode?1:0)&&stream[pos+26]===(b.framebuffer?0:1)&&stream[pos+29]===rotate&&
+      keys[i]===ax&&keys[i+1]===ay&&keys[i+2]===bx&&keys[i+3]===by&&keys[i+4]===cx&&keys[i+5]===cy&&
+      keys[i+6]===tint&&keys[i+7]===alpha&&
+      stream[pos+14]===Math.fround(u)&&stream[pos+15]===Math.fround(v)&&
+      stream[pos+16]===Math.fround(U)&&stream[pos+17]===Math.fround(V)&&
+      stream[pos+22]===Math.fround(clip[0])&&stream[pos+23]===Math.fround(clip[1])&&
+      stream[pos+24]===Math.fround(clip[2])&&stream[pos+25]===Math.fround(clip[3])){
+    scene.flags[n]=2;scene.reusedWords+=34;counts.hits++;pos+=34;return;
+   }
+   keys[i]=ax;keys[i+1]=ay;keys[i+2]=bx;keys[i+3]=by;keys[i+4]=cx;keys[i+5]=cy;
+   keys[i+6]=tint;keys[i+7]=alpha;
+   scene.flags[n]=1;counts.misses++;
+  }else scene.flags[(pos-scene.start)/34]=0;
+ }
  reserve(34);const t=stream;let i=pos;
  t[i++]=4;t[i++]=part?part.id:b.id;t[i++]=(o.blendMode||0)&3;t[i++]=b.scaleMode?1:0;t[i++]=light;t[i++]=fog;
  if(corners){
@@ -383,7 +491,10 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotat
  t[i++]=clip[0];t[i++]=clip[1];t[i++]=clip[2];t[i++]=clip[3];
  t[i++]=b.framebuffer?0:1;t[i++]=light?1:0;t[i++]=fx.gamma;t[i++]=rotate;
  t[i++]=fx.hue;t[i++]=fx.sat;t[i++]=fx.bright;t[i++]=fx.contrast;
- for(let j=pos+6;j<i;j++)if(!Number.isFinite(t[j])){if(!diag.invalid)diag.invalid=[o.name,j-pos-6,String(t[j]),o.constructor.name];return}
+ for(let j=pos+6;j<i;j++)if(!Number.isFinite(t[j])){
+  if(scene&&pos<scene.end)scene.flags[(pos-scene.start)/34]=0;
+  if(!diag.invalid)diag.invalid=[o.name,j-pos-6,String(t[j]),o.constructor.name];return
+ }
  pos=i;
 }
 // Pack small, visible game sprites into 1024px pages. Keep the public atlas
@@ -442,7 +553,15 @@ function sampled(t){
  if(t.slice)return t.slice;
  if(f.width*f.height*2>b.width*b.height||!b.resource.src.includes('/TextureAtlas/')||b.resource.src.includes('/game_'))return t;
  const sub=new BaseTexture(b.resource.source,{width:f.width,height:f.height,resolution:r,scaleMode:b.scaleMode});
- sub.region=[Math.round(f.x*r),Math.round(f.y*r),sub.realWidth,sub.realHeight];
+ const w=sub.realWidth,h=sub.realHeight;
+ sub.region=[Math.round(f.x*r),Math.round(f.y*r),w,h];
+ // Only private color slices can grow. Preserve their logical frame and
+ // UV extent. A replicated edge avoids a seam at the last BC7 block.
+ if(kd11Output.bc7&&((w|h)&3)&&w*h>=16384&&!/displacement/i.test(b.resource.src)){
+  const pw=(w+3)&~3,ph=(h+3)&~3;
+  sub.setSize(pw/r,ph/r);sub.padded=true;
+  return t.slice=new Texture(sub,new Rectangle(0,0,w/r,h/r),t.orig,t.trim,0);
+ }
  return t.slice=new Texture(sub,null,t.orig,t.trim,0);
 }
 // Convert screen positions to the atlas UV of each transformed portrait mask.
@@ -453,6 +572,7 @@ function layerMasks(o,m,p,t){
   if(!s||n===4||f.enabled===false||s.destroyed||!s.texture?.valid||
      !['EraseFilter','DisplaceFilter'].includes(kind))continue;
   const q=s.matrix(p),u=sampled(s.texture),b=u.baseTexture,g=u.frame,z=u.trim||u.orig;
+  b.exact=true;
   const det=q.a*q.d-q.c*q.b;
   // KD renders masks to private, premultiplied textures. Reuse them
   // directly, without asking the canvas uploader for a second copy.
@@ -535,17 +655,18 @@ function drawSprite(o,m,a,clip,fx,p){
  const x=(t.trim?.x||0)-t.width*o.anchor.x,y=(t.trim?.y||0)-t.height*o.anchor.y;
  if(o instanceof SimplePlane&&o.n>2){
   const {n,m:rows}=o,buf=o.geometry.buffers[0].data,verts=new Float32Array(8);
+  const su=b.padded?f.width/b.width:1,sv=b.padded?f.height/b.height:1;
   for(let j=0;j<rows-1;j++)for(let i=0;i<n-1;i++){
    const k=(j*n+i)*2;
    for(let q=0;q<4;q++){const l=k+2*((q&1)+(q>>1)*n);verts[2*q]=buf[l];verts[2*q+1]=buf[l+1]}
-   quad(b,o,m,0,0,1,1,i/(n-1),j/(rows-1),(i+1)/(n-1),(j+1)/(rows-1),o.tint,a,clip,fx,0,0,0,0,verts);
+   quad(b,o,m,0,0,1,1,i/(n-1)*su,j/(rows-1)*sv,(i+1)/(n-1)*su,(j+1)/(rows-1)*sv,o.tint,a,clip,fx,null,0,0,0,verts);
   }
  }else{
   const mark=pos;
   if(drawingTarget&&o.filters?.length)layerMasks(o,m,p,t);
   const after=pos;
   const pack=b.gameAtlas&&!b.scaleMode&&!t.rotate&&!o.filters?.length&&b.width===2048&&b.height===2048;
-  quad(b,o,m,x,y,z.width,z.height,f.x/b.width,f.y/b.height,f.right/b.width,f.bottom/b.height,o.tint,a,clip,fx,0,0,0,t.rotate,null,pack?t:null);
+  quad(b,o,m,x,y,z.width,z.height,f.x/b.width,f.y/b.height,f.right/b.width,f.bottom/b.height,o.tint,a,clip,fx,null,0,0,t.rotate,null,pack?t:null);
   if(pos===after)pos=mark;
   else if(!drawingTarget&&b.framebuffer&&o.constructor===SimplePlane&&currentPlane(o,t)&&
    o.n===2&&o.m===2&&!o.mask&&!o.filters?.length&&!o.children.length&&!o.blendMode&&
@@ -566,21 +687,28 @@ function traverse(o,p,a,clip,fx,board){
   clip=[Math.max(clip[0],x),Math.max(clip[1],y),Math.min(clip[2],x+b.width*t.a),Math.min(clip[3],y+b.height*t.d)];
  }
  if(board&&o===board.obj){
-  quad(board.b,o,identity,0,0,2000,1000,0,0,1,1,0xffffff,1,clip,board.fx,0,board.light,board.fog);return;
+  quad(board.b,o,identity,0,0,2000,1000,0,0,1,1,0xffffff,1,clip,board.fx,null,board.light,board.fog);return;
  }
  fx=effects(o===board?.skip?null:o.filters,fx);
  if(o instanceof Sprite)drawSprite(o,m,a,clip,fx,p);
- if(o.shapes)for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,r.x,r.y,r.w,r.h,0,0,1,1,r.tint,r.alpha*a,clip,fx,r.rot);
+ if(o.shapes){
+  for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,0,0,0,0,0,0,1,1,0,a,clip,fx,r);
+ }
  if(o.sortableChildren&&o.sortDirty)o.sortChildren();
  for(const child of o.children)traverse(child,m,a,clip,fx,board);
 }
 
 let pending=0,delivery=Promise.resolve();
 const dirty=new Set();
-const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0};
-function same(start,prior){
+const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0,hits:0,misses:0};
+function same(start,prior,cache){
  if(!prior||prior.length!==pos-start)return false;
- for(let i=0;i<prior.length;i++)if(prior[i]!==stream[start+i])return false;
+ for(let i=0;i<7;i++)if(prior[i]!==stream[start+i])return false;
+ if(cache?.reusedWords===prior.length-7)return true;
+ for(let i=7;i<prior.length;i+=34){
+  if(cache&&cache.flags[(i-7)/34]===2)continue;
+  for(let k=i;k<i+34;k++)if(prior[k]!==stream[start+k])return false;
+ }
  return true;
 }
 function snapshot(start,end,prior){
@@ -592,10 +720,11 @@ function depends(i){
  return dirty.has(stream[i+1])||stream[i+4]&&dirty.has(stream[i+4])||stream[i+5]&&dirty.has(stream[i+5]);
 }
 function boardCache(begin,renderer){
+ const cache=endSceneCache();
  const id=renderer.board.id;
  // The lighting and portrait passes can run without changing map pixels.
  // Only skip the map if its geometry and every input resource are stable.
- if(!diag.forceFull&&same(begin,renderer.lastBoard)){
+ if(!diag.forceFull&&same(begin,renderer.lastBoard,cache)){
   for(const b of uploads)dirty.add(b.id);
   let changed=false;
   if(dirty.size>1)for(let i=begin+7;i<pos;i+=34)if(depends(i)){changed=true;break}
@@ -615,6 +744,7 @@ function boardCache(begin,renderer){
  renderer.lastBoard=snapshot(begin,pos,renderer.lastBoard);
 }
 function stageCache(start,renderer){
+ const cache=endSceneCache();
  const first=start+7,last=renderer.last,end=pos,s=outputScale;
  const boxes=[];
  // Compute the union of the old and new locations without joining distant changes.
@@ -638,13 +768,16 @@ function stageCache(start,renderer){
   if(boxes.length>6||(r-l)*(b-t)>950000*s*s)full=true;
  };
  const match=(i,j)=>{
-  for(let k=0;k<34;k++)if(stream[i+k]!==last[j+k])return false;
+  if(i-first!==j||!cache||cache.flags[j/34]!==2)
+   for(let k=0;k<34;k++)if(stream[i+k]!==last[j+k])return false;
   if(dirty.size&&depends(i)){extent(stream,i);extent(last,j)}
   return true;
  };
  if(!full&&last.length===end-first){
-  for(let i=first,j=0;!full&&i<end;i+=34,j+=34){
-   if(!match(i,j)){changed=true;extent(stream,i);extent(last,j)}
+  if(dirty.size||cache?.reusedWords!==last.length){
+   for(let i=first,j=0;!full&&i<end;i+=34,j+=34){
+    if(!match(i,j)){changed=true;extent(stream,i);extent(last,j)}
+   }
   }
  }else if(!full){
   // Added and removed quads invalidate the unmatched middle of the list.
@@ -716,35 +849,97 @@ function encode(){
  }
  return new Uint8Array(v.buffer.slice(0,out*4));
 }
-function pixels(b){
- const s=b.resource.source,w=b.realWidth,h=b.realHeight;
- if(!s&&b.destroyed)return new Uint8Array(new Float32Array([1,b.id,1,1,0]).buffer);
- if(!s)throw Error("Missing source for texture "+b.id);
+// Snapshot dimensions before yielding. A mod may dispose or resize a source
+// while the previous upload is in transit. Atlas patches stay ordered.
+function upload(b){
+ const source=b.resource.source;
+ if(!source&&!b.destroyed)throw Error('Missing source for texture '+b.id);
+ const w=source?b.realWidth:1,h=source?b.realHeight:1;
+ const image=source&&typeof HTMLImageElement!=='undefined'&&source instanceof HTMLImageElement;
+ const worker=image&&!b.exact&&!/displacement/i.test(b.resource.src)&&!b.region&&!b.page&&source.complete&&source.naturalWidth===w&&source.naturalHeight===h&&
+  w*h>=262144&&/\.png(?:[?#]|$)/i.test(b.resource.src);
+ const header=b.page?[10,b.id,b.x,b.y,w,h]:[kd11Output.bc7&&(!image||b.exact||/displacement/i.test(b.resource.src))?13:1,b.id,w,h];
+ return {source,region:b.region,padded:b.padded,w,h,header,worker,size:header.length*4+4*w*h};
+}
+function pixels({source:s,w,h,header,region,padded},data,offset){
+ new Float32Array(data.buffer,offset,header.length).set(header);
+ if(!s)return;
  const c=s instanceof HTMLCanvasElement&&s.width===w&&s.height===h?s:canvas(w,h);
- const g=c.getContext('2d',{willReadFrequently:true});
- if(b.region)g.drawImage(s,...b.region,0,0,w,h);
- else if(c!==s)g.drawImage(s,0,0,w,h);
- const header=b.page?[10,b.id,b.x,b.y,w,h]:[1,b.id,w,h];
- const bytes=new Uint8Array(header.length*4+4*w*h);
- new Float32Array(bytes.buffer,0,header.length).set(header);
- bytes.set(g.getImageData(0,0,w,h).data,header.length*4);
- if(c!==s)c.width=c.height=0;
- return bytes;
+ try{
+  const g=c.getContext('2d',{willReadFrequently:true});
+  if(padded)g.drawImage(s,...region,0,0,region[2],region[3]);
+  else if(region)g.drawImage(s,...region,0,0,w,h);
+  else if(c!==s)g.drawImage(s,0,0,w,h);
+  const start=offset+header.length*4;
+  data.set(g.getImageData(0,0,w,h).data,start);
+  if(padded){
+   const p=new Uint32Array(data.buffer,start,w*h),x=region[2],y=region[3];
+   if(x<w)for(let row=0;row<y;row++)p.fill(p[row*w+x-1],row*w+x,(row+1)*w);
+   for(let row=y;row<h;row++)p.copyWithin(row*w,(y-1)*w,y*w);
+  }
+ }finally{if(c!==s)c.width=c.height=0}
+}
+let worker,retire,workerDisabled=false;
+function stopWorker(){worker?.terminate();worker=null}
+async function asyncPixels(entry){
+ let image,timer;
+ try{
+  clearTimeout(retire);
+  worker??=new Worker('./rusted-kinks/upload-worker.js');
+  image=await createImageBitmap(entry.source);
+  if(image.width!==entry.w||image.height!==entry.h)throw Error('Image dimensions changed');
+  const result=await new Promise((resolve,reject)=>{
+   timer=setTimeout(reject,4000);
+   worker.onmessage=event=>resolve(event.data);
+   worker.onerror=event=>{event.preventDefault();reject()};
+   worker.postMessage({image,id:entry.header[1]},[image]);
+  });
+  if(!(result instanceof Uint8Array)||result.length!==entry.size)throw Error('Invalid bitmap');
+  worker.onmessage=worker.onerror=null;
+  retire=setTimeout(stopWorker,3000);
+  diag.workerUploads++;
+  return result;
+ }catch{
+  stopWorker();workerDisabled=true;diag.workerFallbacks++;
+  return null;
+ }finally{image?.close();clearTimeout(timer)}
 }
 async function send(queue,bytes){
+ let pendingUpload,failed;
  try{
-  let pack=[],length=0;
-  const flush=async()=>{if(!length)return;const data=pack.length===1?pack[0]:new Uint8Array(length);
-   if(pack.length>1){let offset=0;for(const p of pack){data.set(p,offset);offset+=p.length}}
-   diag.bytes+=length;pack=[];length=0;await kd11Output.packet(data)};
-  for(const b of queue){const data=pixels(b);pack.push(data);length+=data.length;if(length>=4194304)await flush()}
-  if(length&&length+bytes.length<8388608){const merged=new Uint8Array(length+bytes.length);let offset=0;
-   for(const p of pack){merged.set(p,offset);offset+=p.length}merged.set(bytes,length);bytes=merged;
-  }else await flush();
+  // Fill one contiguous batch while Electron accepts its predecessor.
+  // There is never more than one upload IPC outstanding and the draw is last.
+  for(let i=0;i<queue.length;){
+   const start=i,first=queue[i++];
+   let length=first.size,data=null;
+   if(first.worker&&!workerDisabled&&typeof Worker==='function'&&typeof createImageBitmap==='function')
+    data=await asyncPixels(first);
+   if(!data){
+    while(i<queue.length&&!queue[i].worker&&length+queue[i].size<=4194304)length+=queue[i++].size;
+    const merge=i===queue.length&&length+bytes.length<=8388608;
+    data=new Uint8Array(length+(merge?bytes.length:0));
+    let offset=0;
+    for(let j=start;j<i;j++){
+     const entry=queue[j];pixels(entry,data,offset);offset+=entry.size;
+    }
+    if(merge){data.set(bytes,length);bytes=data;break}
+   }
+   if(pendingUpload)await pendingUpload;
+   if(failed)throw failed;
+   diag.bytes+=length;
+   pendingUpload=kd11Output.packet(data).catch(e=>{failed=e});
+  }
+  if(pendingUpload)await pendingUpload;
+  if(failed)throw failed;
   diag.bytes+=bytes.length;diag.stats=await kd11Output.packet(bytes);
  }catch(e){error(e);diag.fatal=true}
  finally{pending--}
 }
+let refresh=true;
+const invalidate=()=>{refresh=true};
+kd11Output.onRefresh?.(invalidate);
+for(const event of ['resize','focus','pageshow'])addEventListener(event,invalidate);
+document.addEventListener?.('visibilitychange',invalidate);
 let lastBounds='';
 function bounds(view){
  const d=devicePixelRatio,r=view.getBoundingClientRect(),a=[r.x*d,r.y*d,r.width*d,r.height*d];
@@ -755,7 +950,7 @@ function bounds(view){
   const b=el.getBoundingClientRect();
   if(b.width&&b.height&&getComputedStyle(el).visibility!=='hidden')a.push((b.left-r.x)*d,(b.top-r.y)*d,(b.right-r.x)*d,(b.bottom-r.y)*d);
  }
- const key=a.join(',');if(key!==lastBounds){lastBounds=key;kd11Output.bounds(a.map(Math.round))}
+ const key=a.join(',');if(key!==lastBounds){lastBounds=key;refresh=true;kd11Output.bounds(a.map(Math.round))}
 }
 class Renderer{
  constructor(view,opts){
@@ -814,22 +1009,34 @@ class Renderer{
     bind(this.board,2000,1000,true);
     const chain=[];for(let p=kdmapboard.parent;p;p=p.parent)chain.unshift(p);
     let parent=identity;for(const p of chain)parent=p.matrix(parent);
+    beginSceneCache(this,true);
     traverse(kdmapboard,parent,1,clip,baseFX,{skip:kdmapboard});
     boardCache(begin,this);
    }
    const startScreen=pos;
-   bind(null,2000,1000,true);traverse(o,identity,1,clip,baseFX,pass);
+   bind(null,2000,1000,true);beginSceneCache(this,false);
+   traverse(o,identity,1,clip,baseFX,pass);
    for(const b of uploads)dirty.add(b.id);
    stageCache(startScreen,this);
    if(clock%12===1)bounds(this.view);
-   trimImages(start);
+   trimImages(start);if(labels.size)trimLabels();
    if(clock%180===0)for(const b of active)if(!b.framebuffer&&clock-b.used>3600){
     if(pages.delete(b))b.destroy();else b.dispose();
    }
+   // A clean screen reuses the native backbuffer. Keep ticking gameplay and
+   // mods, but don't allocate or send a no-op present across the bridge.
+   if(!refresh&&startScreen===0&&pos===7&&!stream[6]&&!release.length&&!uploads.size){
+    pos=0;diag.quiet++;diag.ms+=performance.now()-start;return;
+   }
+   refresh=false;
    for(const id of release){reserve(2);stream[pos++]=2;stream[pos++]=id}
    release=[];
-   const queue=Array.from(uploads);uploads.clear();
-   for(const entry of queue){const b=entry.page||entry;b.sent=true;b.dirty=false;active.add(b)}
+   const queue=[];
+   for(const entry of uploads){
+    queue.push(upload(entry));
+    const b=entry.page||entry;b.sent=true;b.dirty=false;active.add(b);
+   }
+   uploads.clear();
    reserve(1);stream[pos++]=6;
    const bytes=encode();pos=0;
    pending++;diag.stage++;delivery=delivery.then(()=>send(queue,bytes));
