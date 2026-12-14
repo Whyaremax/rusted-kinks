@@ -9,6 +9,16 @@ function fingerprint(fn) {
   for(let i=0;i<s.length;i++)h=Math.imul(h^s.charCodeAt(i),16777619);
   return s.length+':'+(h>>>0);
 }
+// Embedded by package.py. Keep the Map authoritative for fallback and nested searches.
+let heap, owner;
+const wasmStats={searches:0,pops:0,fallbacks:0};
+try {
+  const bytes=Uint8Array.from(atob('__RK_PATH_WASM__'),c=>c.charCodeAt(0));
+  heap=new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+} catch { heap=null; }
+function offer(queue,key,node){
+  return Number.isInteger(key)&&key>=0&&key<65536&&Number.isFinite(node.f)&&queue.put(key,node.f);
+}
 const xy=(function coordinates() {
   // Only strings are memoized. No entity, tile, path or gameplay state survives a query.
   const cells=new Array(144*144);
@@ -123,6 +133,7 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
     let yy = 0;
     let loc = "";
     let allowWiredDoors = TilesTemp.includes('D') && (!Enemy || !KDIsFlying(Enemy));
+    let queue=null, tried=false;
     while (open.size > 0) {
         if (trimLongDistance && (closed.size > KDPFTrim || open.size > 3 * KDPFTrim)) {
             console.log("Quit pathfinding");
@@ -133,7 +144,23 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
         let lc = 1000000000;
         let dx = 0;
         let dy = 0;
-        open.forEach(o => {
+        if (!tried && heap && open.size>=48) {
+            tried=true;
+            owner={};
+            queue=owner;
+            heap.reset();
+            for (const [key,node] of open) {
+                if (!offer(heap,key,node)) {queue=null; wasmStats.fallbacks++; break;}
+            }
+            if(queue) wasmStats.searches++;
+        }
+        if(queue && queue===owner) {
+            const key=heap.pop();
+            lowest=open.get(key);
+            if(key<0 || !lowest){queue=null; lowest=undefined; wasmStats.fallbacks++;}
+            else wasmStats.pops++;
+        }
+        if(!lowest) open.forEach(o => {
             if (o.f < lc) {
                 lc = o.f;
                 lowest_old = lowest;
@@ -309,6 +336,9 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
                     let closedSucc = closed.get(q);
                     if (!closedSucc || closedSucc.f > s.f) {
                         open.set(q, s);
+                        if(queue && queue===owner && q!==lowIndex && !offer(heap,q,s)){
+                            queue=null; wasmStats.fallbacks++;
+                        }
                     }
                 }
             });
@@ -545,5 +575,5 @@ install("KinkyDungeonGetEnemy","5403:2790992367",function KinkyDungeonGetEnemy(e
         return KinkyDungeonGetEnemy(enemytags, Level, Index, Tile, requireTags, alliances, bonusTags, filterTags, requireSingleTag, 0, false);
     return undefined;
 });
-globalThis.KD5514Turns={installed,skipped};
+globalThis.KD5514Turns={installed,skipped,wasm:!!heap,wasmStats};
 })();

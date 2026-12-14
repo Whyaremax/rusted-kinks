@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Build the manual Windows overlay after Build.cmd. No game installation is read."""
-import hashlib
+import hashlib, base64, subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -18,11 +18,18 @@ files['rusted-kinks/legal/MPL-2.0.txt'] = root / 'LICENSES/MPL-2.0.txt'
 files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 # This build changes the native graphics protocol. Ship the matching source
 # beside the existing notices and keep the original release archive intact.
-for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
+for name in ('path.rs', 'Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
     files['rusted-kinks/legal/source/' + name] = base / name
-out = base / 'dist' / 'Rusted-Kinks-v0.1.7.1-KD-5.5.14-Windows-x64.zip'
+out = base / 'dist' / 'Rusted-Kinks-v0.1.7.2-KD-5.5.14-Windows-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
+wasm = out.parent / 'path.wasm'
+subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib',
+                '-C', 'opt-level=3', '-C', 'strip=symbols', '-C', 'link-arg=-zstack-size=65536',
+                str(base / 'path.rs'), '-o', str(wasm)], check=True)
+turns = 'resources/app/rusted-kinks/kd5514-turns.js'
+assert payload[turns].count(b'__RK_PATH_WASM__') == 1
+payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', base64.b64encode(wasm.read_bytes()))
 binary = payload['resources/app/rusted-kinks/kd11-aa.node']
 pe = int.from_bytes(binary[60:64], 'little')
 if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
