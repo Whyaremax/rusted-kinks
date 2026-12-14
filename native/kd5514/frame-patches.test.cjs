@@ -26,13 +26,50 @@ test('5.5.14 frame changes are line stable and skip changed implementations',opt
  assert.equal(patched.split('\n').length,source.split('\n').length);
  assert.ok(patch(patched)===patched);
  for(const name of ['KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
-   'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList',
+   'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList','ModelDrawLayer','KDCullModelContainerContainer',
    'DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){
   const fn=part(source,name);
   assert.ok(part(patched,name)!==fn,name);
   const changed='\n'+fn.replace('{','{ /* changed */');
   assert.ok(patch(changed)===changed);
  }
+});
+test('layer visibility rechecks own poses after edits and mod callbacks',opt,()=>{
+ function run(s){
+  const poses=Object.assign(Object.create({Inherited:true}),{Idle:false});
+  const layer={Name:'body',HidePoses:{Inherited:true},Poses:{Idle:true}},mc={Poses:poses};
+  const g={LayerLayer(){poses.Moving=true;return 'body'},KDLayerPropName(){poses.Turn=true;return 'body'}};
+  vm.runInNewContext(part(s,'ModelDrawLayer'),g);
+  const check=(model={})=>g.ModelDrawLayer(mc,model,layer,poses);
+  const results=[check()];
+  poses.Inherited=true;results.push(check());
+  delete poses.Inherited;delete poses.Idle;results.push(check());
+  layer.Poses={Moving:true};layer.HidePrefixPose=['Skip'];results.push(check());
+  delete layer.HidePrefixPose;layer.Poses={Turn:true};
+  results.push(check({Properties:{}}));
+  return results;
+ }
+ assert.deepEqual(run(source),[true,false,false,true,true]);
+ assert.deepEqual(run(patched),run(source));
+});
+test('character loading keeps an independent sprite copy and culls in insertion order',opt,()=>{
+ function run(s){
+  const events=[],sprites=new Map();
+  for(const name of ['keep','a','b'])sprites.set(name,{name,visible:true,removeFromParent(){events.push(name)}});
+  const Container={SpriteList:sprites,SpritesDrawn:new Map([['keep',true]])};
+  const draw=part(s,'DrawCharacter'),start=draw.indexOf('let oldSpriteList'),end=draw.indexOf('let ret = stillLoading');
+  assert(start>0&&end>start);
+  const copy=vm.runInNewContext(draw.slice(start,end)+'oldSpriteList',{Container});
+  let time=1;
+  const g={KDlastCull:new Map(),KDCurrentModels:new Map(),KDCULLTIME:10,CommonTime:()=>time,KDSpritesToCull:[]};
+  vm.runInNewContext(part(s,'KDCullModelContainerContainer'),g);
+  const mc={Containers:new Map([['test',Container]])};
+  const cull=()=>g.KDCullModelContainerContainer(mc,'test');
+  const changed=cull(),hidden=[...sprites.values()].map(v=>v.visible);
+  time=3000;
+  return [changed,hidden,cull(),cull(),events,[...sprites.keys()],[...copy.keys()],g.KDSpritesToCull.map(v=>v.name)];
+ }
+ assert.deepEqual(run(patched),run(source));
 });
 test('primitive checks match KD on changed, missing, inherited and unique fields',opt,()=>{
  for(const name of ['DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){

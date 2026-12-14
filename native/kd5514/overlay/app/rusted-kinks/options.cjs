@@ -3,14 +3,14 @@
 const fs=require('node:fs'),path=require('node:path');
 const choices={
  renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16,32,64,...Array.from({length:31},(_,i)=>'ss'+(i+2))],
- portraits:[true,false],turns:[true,false],bc7:[false,true],leanUI:[true,false]
+ portraits:[true,false],turns:[true,false],bc7:[false,true],leanUI:[true,false],
+ fps:[60,90,120,144,0],idleFrames:[false,true]
 };
-const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true,bc7:false,leanUI:true};
+const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true,bc7:false,leanUI:true,fps:60,idleFrames:false};
 function validate(input){
  const out={};
  for(const [key,values] of Object.entries(choices)){
-  if(key==='leanUI'&&input?.leanUI===undefined){out.leanUI=defaults.leanUI;continue}
-  if(key==='bc7'&&input?.bc7===undefined){out.bc7=false;continue}
+  if(['leanUI','bc7','fps','idleFrames'].includes(key)&&input?.[key]===undefined){out[key]=defaults[key];continue}
   if(!values.includes(input?.[key]))throw Error('Invalid graphics option '+key);
   out[key]=input[key];
  }
@@ -44,7 +44,7 @@ function page(html,options){
  const tag=(name,attrs='')=>'<script src="./rusted-kinks/'+name+'.js"'+attrs+'></script>';
  return base.replace(pixi,native?tag('scene'):pixi).replace(filters,native?'':filters)
    .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+
-    tag('power',' data-mode="'+profile+'"')+(native?'':tag('KDPlay5514'))+
+    tag('power',' data-mode="'+profile+'"')+(native?tag('meter'):tag('KDPlay5514'))+
     tag('models')+tag('texture-pool')+tag('atlas-lifetime')+(turns?tag('kd5514-turns'):'')+tag('reports')+tag('settings'));
 }
 module.exports={choices,defaults,validate,preferences,page};

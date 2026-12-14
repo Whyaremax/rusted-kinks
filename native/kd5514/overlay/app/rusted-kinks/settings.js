@@ -80,6 +80,13 @@
  ];
  if(!vulkan)performanceRows.push(button('leanUI','Low memory UI',[true,false],
   v=>enabled()?(v?'On':'Off'):'Native only',()=>!enabled()));
+ if(!vulkan)performanceRows.push(
+  button('fps','Frame limit',[60,90,120,144,0],v=>!enabled()?'Native only':
+   settings.profile!=='desktop'?'Profile':v?v+' FPS':'Display',()=>!enabled()||settings.profile!=='desktop'),
+  button('idleFrames','Idle menus',[false,true],v=>!enabled()?'Native only':v?'On':'Off',()=>!enabled()),
+  {type:'button',refvar:'RK5514_meter',
+   get name(){return 'Frame meter  '+(window.KDNative?.meter?.visible?'On':'Off')},
+   block:()=>!window.KDNative?.meter,click:()=>window.KDNative?.meter?.toggle()??true});
  KDModConfigs[tab]=graphics;
  let section='Graphics';
  const hybrid='KDHybrid',accent='#ffcb63';
@@ -137,14 +144,19 @@
    help(0,settings.profile==='desktop'?(enabled()?'4000 x 2000 game canvas':'Uses your game resolution'):'2000 x 1000 game canvas');
    help(1,'Reduces work between turns');
    if(!vulkan)help(2,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
-   const row=vulkan?2:3;
    const rates={laptop:[60,30],battery:[30,15]}[settings.profile];
-   if(rates){
+   if(!vulkan){
+    help(3,rates?'Up to '+rates[0]+' FPS, '+rates[1]+' idle. Background 10-15':
+     'Display uses your screen refresh rate');
+    help(4,'Reduces work in inventory and pause');
+    help(5,window.KDNative?.meter?'F9 toggles live DX11 stats':'Start in Native DX11 to use F9');
+   }else if(rates){
+    const row=2;
     DrawTextFitKD('Frame limits',1085,222+80*row,370,KDBaseWhite,undefined,27);
     help(row,'Up to '+rates[0]+' FPS in play, '+rates[1]+' when idle');
     DrawTextFitKD('Background limits',1085,302+80*row,370,KDBaseWhite,undefined,27);
     help(row+1,'15 FPS unfocused, 10 when hidden');
-   }else help(row,'Laptop and Battery limit idle FPS');
+   }else help(2,'Laptop and Battery limit idle FPS');
   }
   DrawTextFitKD('Running  '+current(),1140,702,500,KDBaseWhite,undefined,26);
   DrawTextFitKD(status(),1140,782,500,KDBaseWhite,undefined,27);

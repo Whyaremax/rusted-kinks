@@ -4,8 +4,9 @@ const assert=require('node:assert/strict'),test=require('node:test');
 const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const file=path.join(__dirname,'overlay/app/rusted-kinks/scene.js');
 const source=fs.readFileSync(file,'utf8');
-function runtime(mode='laptop'){
- const box={window:{},kd11Output:{mode,onRefresh:fn=>{box.refresh=fn}},addEventListener(){},fetch(){},
+function runtime(mode='laptop',idleFrames=false){
+ const box={window:{},events:{},kd11Output:{mode,idleFrames,onRefresh:fn=>{box.refresh=fn}},
+  addEventListener:(event,fn)=>{box.events[event]=fn},fetch(){},
   document:{createElement(){return {getContext:()=>({fillRect(){},fillText(){},scale(){},measureText(v){return {width:v.length*8}}})}}}};
  const end=source.lastIndexOf('})();');
  assert(end>0);
@@ -204,6 +205,19 @@ test('dirty resource changes are tracked even through common prefixes and suffix
  assert.equal(run(big,b)[6],1);
  assert.equal(run(big,b)[6],0,'snapshot includes all records after early full redraw');
 });
+test('damage storage survives overflow, containment and a bridge across regions',()=>{
+ const {lab}=runtime(),r={board:{id:90}};
+ const separated=Array.from({length:7},(_,j)=>sprite(j+1,10+40*j,20));
+ function run(list){lab.reset([...screen,...list.flat()]);return lab.stage(r)}
+ run([]);const scratch=r.damage;
+ assert.equal(run(separated)[6],1);
+ assert.equal(run(separated)[6],0);
+ run([]);
+ const merged=run([...separated.slice(0,3),sprite(10,12,20,2,2),sprite(11,15,20,82,8)]);
+ assert.deepEqual(Array.from(merged.slice(6,11)),[2,8,18,102,34]);
+ assert.equal(merged.length,11+34*5);
+ assert.equal(r.damage,scratch);
+});
 test('portrait damage covers the old and new crop, including mirrored quads',()=>{
  const {lab}=runtime(),r={board:{id:9}};
  const a=sprite(21,10,10,1000,900),b=sprite(22,1010,10,-1000,900);
@@ -284,6 +298,47 @@ test('persistent scene slots match uncached commands through direct edits and re
  for(let n=0;n<18;n++)compare();
  assert(cached.stats.cache.hits>before,'cache warms again after scrolling');
 });
+test('warm shape runs honor direct edits, culls, replacement slots and texture changes',()=>{
+ function fixture(disable){
+  const {lab,Texture,BaseTexture,Container,Graphics,filters,stats}=runtime('desktop');
+  stats.noSceneCache=disable;
+  const renderer={board:new BaseTexture(null,{target:true,width:2000,height:1000})};
+  const root=new Container(),arc=new Graphics().lineStyle(2,0,.55).arc(70,90,25,0,Math.PI*2);
+  const disc=new Graphics().beginFill(0xffffaa).drawEllipse(90,150,30,30);
+  const mask=new Graphics().beginFill(0).drawRect(0,0,200,200);
+  const box=new Graphics().beginFill(0x123456).drawRect(60,35,15,15);
+  root.addChild(arc,disc);
+  return {root,arc,disc,mask,box,filters,stats,white:Texture.WHITE.baseTexture,
+   render:board=>lab.frame(renderer,root,board)};
+ }
+ const cached=fixture(false),reference=fixture(true);
+ function compare(edit){
+  if(edit){edit(cached);edit(reference)}
+  for(const board of [true,false]){
+   const actual=cached.render(board),expected=reference.render(board);
+   assert.deepEqual(Buffer.from(Float32Array.from(actual.words).buffer),
+    Buffer.from(Float32Array.from(expected.words).buffer),String(edit));
+   for(const key of ['ids','release'])assert.deepEqual(Array.from(actual[key]),Array.from(expected[key]));
+  }
+ }
+ for(let i=0;i<4;i++)compare();
+ assert.equal(cached.stats.cache.shapeHits,2*(48+48));
+ for(const edit of [
+  x=>x.arc.shapes[47].rot+=.03,x=>x.arc.shapes[0].x++,x=>x.disc.shapes[13].w--,
+  x=>x.disc.shapes[4].alpha=.3,x=>x.arc.shapes[12].tint=0x111133,x=>x.root.alpha=.65,
+  x=>x.root.scale.set(1.02,.91),x=>x.root.rotation=.02,x=>x.root.position.set(4,2),
+  x=>x.arc.blendMode=1,x=>x.white.scaleMode=0,x=>x.white.update(),x=>x.white.dispose(),
+  x=>x.disc.mask=x.mask,x=>x.mask.x=90,x=>x.disc.mask=null,
+  x=>x.arc.filters=[new x.filters.AdjustmentFilter({gamma:.9})],x=>x.arc.filters=null,
+  x=>x.arc.shapes[14].alpha=0,x=>x.arc.shapes[14].alpha=1,
+  x=>x.root.addChildAt(x.box,0),x=>x.root.removeChild(x.box),
+  x=>x.arc.shapes.length=12,x=>x.arc.shapes.reverse(),x=>x.arc.shapes.pop(),
+  x=>x.arc.clear(),x=>x.disc.clear()
+ ]){
+  compare(edit);for(let k=0;k<4;k++)compare();
+ }
+ assert.equal(reference.stats.cache.shapeHits,0);
+});
 test('clean screens omit packets until a refresh, bounds change or release',async()=>{
  const {box,lab,stats,Container}=runtime();
  let width=512;
@@ -302,6 +357,41 @@ test('clean screens omit packets until a refresh, bounds change or release',asyn
  r.board.sent=true;r.board.dispose();await frame();
  assert.equal(packets.length,4);assert.deepEqual(packets.at(-1).slice(-3),[2,r.board.id,6]);
  assert.equal(stats.errors.length,0);
+});
+test('still menus rest between checks while callbacks and immediate invalidations stay live',async()=>{
+ const {box,Application,Ticker,stats,Graphics,Texture}=runtime('desktop',true);
+ Texture.WHITE.baseTexture.sent=true;
+ let time=0,updates=0,callbacks=0;
+ Object.assign(box,{devicePixelRatio:1,performance:{now:()=>time},requestAnimationFrame:fn=>{box.frame=fn},
+  KinkyDungeonState:'Game',KinkyDungeonDrawState:'Inventory',KinkyDungeonCurrentTick:1});
+ box.document.getElementById=()=>null;box.document.querySelectorAll=()=>[];
+ box.kd11Output.bounds=()=>{};box.kd11Output.packet=async()=>({});
+ const app=new Application({resolution:1,width:2000,height:1000});
+ app.view.getBoundingClientRect=()=>({x:0,y:0,width:500,height:250});
+ const g=new Graphics().beginFill(0xaa12bb).drawRect(30,10,50,50);
+ app.stage.addChild(g);
+ Ticker.shared.add(()=>updates++);app.ticker.add(()=>callbacks++);
+ async function frames(n){
+  for(let i=0;i<n;i++){time+=20;box.frame(time);await new Promise(setImmediate)}
+ }
+ await frames(70);
+ assert(stats.rest>20,stats.errors.join('\n'));assert.equal(updates,70);assert.equal(callbacks,70);
+ const sent=stats.stage;
+ g.shapes[0].x++;
+ await frames(5);
+ assert.equal(stats.stage,sent+1,'unannounced edits show on the next probe');
+ for(const wake of [box.events.pointermove,box.events.keydown,box.refresh,stats.wake,
+    ()=>box.KinkyDungeonCurrentTick++,()=>box.KinkyDungeonDrawState='Restart']){
+  await frames(40);
+  const prior=stats.rest;
+  wake();await frames(3);
+  assert.equal(stats.rest,prior);
+ }
+ await frames(40);
+ const rest=stats.rest;
+ box.KinkyDungeonDrawState='Game';await frames(60);
+ assert.equal(stats.rest,rest);assert.equal(updates,callbacks);
+ assert.deepEqual(Array.from(stats.errors),[]);
 });
 test('uploads retain order, bypass BC7 for canvases, and draw last on worker fallback',async()=>{
  const {box,lab,stats}=runtime();

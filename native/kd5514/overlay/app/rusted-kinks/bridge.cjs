@@ -18,6 +18,10 @@ if(process.isMainFrame&&location.protocol==='file:'&&location.pathname.endsWith(
   });
   if(startup.running.renderer==='native')contextBridge.exposeInMainWorld('kd11Output',{
    mode:startup.running.profile,
+   ...(startup.nativeBackend==='dx11'?{
+    fps:startup.running.fps,idleFrames:startup.running.idleFrames,
+    timing:enable=>ipcRenderer.invoke('rk-frame-meter',enable)
+   }:{}),
    bc7:!!startup.info?.bc7,
    onRefresh:fn=>{ipcRenderer.on('kd11-refresh',()=>fn())},
    packet:bytes=>ipcRenderer.invoke('kd11-packet',bytes),

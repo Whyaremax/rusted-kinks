@@ -81,6 +81,13 @@ function install(){
   }catch(err){e.returnValue=null;console.error(err)}
  });
  ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(available(validate(value)))});
+ if(!linux)ipcMain.handle('rk-frame-meter',(e,enable)=>{
+  check(e);
+  if(!dx||info?.gpuTiming===undefined)throw Error('DX11 frame timing unavailable');
+  if(enable===undefined)return dx(5);
+  if(typeof enable!=='boolean')throw Error('Invalid frame meter option');
+  return dx(10,Buffer.from([Number(enable),0,0,0]));
+ });
  ipcMain.handle('kd11-packet',async(e,data)=>{
   check(e);
   if(!dx||!(data instanceof Uint8Array)||!data.length||data.length>128*1024*1024)throw Error('Invalid graphics packet');

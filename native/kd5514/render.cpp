@@ -216,6 +216,66 @@ static LRESULT CALLBACK pane(HWND h,UINT m,WPARAM w,LPARAM l){
  if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
  return DefWindowProcW(h,m,w,l);
 }
+// GPU timings are optional. Only the render thread touches queries and the
+// immediate context. The N-API thread reads a copy of the completed totals.
+struct GpuStats {
+ int enabled=0;
+ UINT64 samples=0,draws=0,dropped=0;
+ double ms=0;
+};
+struct GpuClock {
+ struct Slot {
+  ComPtr<ID3D11Query> range,start,end;
+  unsigned draws=0;
+  bool presented=false;
+ };
+ static constexpr unsigned capacity=8;
+ Slot slots[capacity];
+ unsigned head=0,count=0;
+ GpuStats totals;
+ void poll(ID3D11DeviceContext* ctx){
+  // Never spin, flush, or block an idle window waiting for a timestamp.
+  while(count){
+   auto& s=slots[head];
+   D3D11_QUERY_DATA_TIMESTAMP_DISJOINT range={};
+   UINT64 first=0,last=0;
+   auto read=[&](ID3D11Query* q,void* p,UINT size){
+    const HRESULT hr=ctx->GetData(q,p,size,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if(FAILED(hr))totals.enabled=-1;
+    return hr==S_OK;
+   };
+   if(!read(s.range.Get(),&range,sizeof(range))||!read(s.start.Get(),&first,sizeof(first))||
+      !read(s.end.Get(),&last,sizeof(last)))return;
+   if(s.presented){
+    if(range.Disjoint||!range.Frequency||last<first)totals.dropped++;
+    else{
+     totals.ms+=1000.0*double(last-first)/double(range.Frequency);
+     totals.draws+=s.draws;totals.samples++;
+    }
+   }
+   head=(head+1)%capacity;count--;
+  }
+ }
+ Slot* begin(ID3D11Device* d,ID3D11DeviceContext* ctx,unsigned draws){
+  if(totals.enabled!=1||count==capacity)return nullptr;
+  auto& s=slots[(head+count)%capacity];
+  if(!s.range){
+   const D3D11_QUERY_DESC disjoint={D3D11_QUERY_TIMESTAMP_DISJOINT,0},stamp={D3D11_QUERY_TIMESTAMP,0};
+   if(FAILED(d->CreateQuery(&disjoint,&s.range))||FAILED(d->CreateQuery(&stamp,&s.start))||
+      FAILED(d->CreateQuery(&stamp,&s.end))){
+    totals.enabled=-1;return nullptr;
+   }
+  }
+  s.draws=draws;
+  ctx->Begin(s.range.Get());ctx->End(s.start.Get());
+  return &s;
+ }
+ void finish(ID3D11DeviceContext* ctx,Slot* s,unsigned draws,bool presented){
+  if(!s){if(presented&&totals.enabled==1)totals.dropped++;return;}
+  ctx->End(s->end.Get());ctx->End(s->range.Get());
+  s->draws=draws-s->draws;s->presented=presented;count++;
+ }
+};
 struct Engine {
  HWND hwnd=nullptr;
  ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> ctx; ComPtr<IDXGISwapChain> swap;
@@ -249,6 +309,9 @@ struct Engine {
  unsigned cursor=0,activeBlend=~0u;
  vector<Instance> batch; Key key={}; unsigned current=0; float w=2000,h=1000;
  mutex lock; condition_variable ready; deque<vector<float>> queue; thread worker;
+ GpuStats gpuStats;
+ UINT64 timingSession=0;
+ bool pollResults=false;
  // Recycle only small draw buffers. A one-off atlas upload must not set
  // the permanent high-water mark of the render queue.
  vector<float> recycle[2];
@@ -607,8 +670,10 @@ struct Engine {
   for(unsigned y=0;y<t.h;y++)memcpy(data.data()+4ull*t.w*y,(char*)m.pData+size_t(y)*m.RowPitch,4ull*t.w);
   ctx->Unmap(staging.Get(),0);lock_guard<mutex> g(lock);shot.swap(data);
  }
- void execute(const vector<float>& data){
+ void execute(const vector<float>& data,GpuClock* timer){
   size_t off=0;
+  GpuClock::Slot* sample=nullptr;
+  bool started=false;
   auto take=[&](size_t n){require(n<=data.size()-off);auto p=data.data()+off;off+=n;return p;};
   auto number=[&](){float v=*take(1);require(v>=0&&v<16777216&&floorf(v)==v);return unsigned(v);};
   auto start=chrono::steady_clock::now();
@@ -633,6 +698,9 @@ struct Engine {
    }else if(op==2){
     unsigned id=number();require(id);erase(id);
    }else if(op==3||op==8){
+    // Exclude texture uploads preceding the first target. One interval
+    // covers all layers, dirty regions and the final transfer, not Present.
+    if(timer&&!started){sample=timer->begin(d.Get(),ctx.Get(),calls);started=true;}
     current=number();w=*take(1);h=*take(1);require(w>0&&h>0&&w<100000&&h<100000);
     unsigned x=number(),y=number(),clear=number();
     unsigned left=0,top=0,tw=x,th=y;
@@ -734,6 +802,7 @@ struct Engine {
     const unsigned area=t.w*t.h;
     bool partial=chain&&frames.load()&&!whole&&!redraw&&!snap&&dirtyCount&&dirtyPixels<area/4;
     if(partial)transferRects(rects,dirtyCount);else transferFull();
+    if(timer){timer->finish(ctx.Get(),sample,calls,true);started=false;}
     submitUs+=chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now()-start).count();
     if(snap)snapshot();
     HRESULT status=S_OK;
@@ -753,14 +822,28 @@ struct Engine {
    }else throw runtime_error("Unknown KD11 opcode");
   }
   flush();
+  if(started)timer->finish(ctx.Get(),sample,calls,false);
  }
  void run(){
   try{
+   GpuClock timer;
+   UINT64 session=0;
    for(;;){
     vector<float> data;
-    {unique_lock<mutex> g(lock);ready.wait(g,[&]{return stop||!queue.empty();});
-     if(stop)return;data.swap(queue.front());queue.pop_front();}
-    execute(data);
+    bool enabled,reset;
+    {unique_lock<mutex> g(lock);ready.wait(g,[&]{return stop||!queue.empty()||pollResults;});
+     if(stop)return;
+     if(!queue.empty()){data.swap(queue.front());queue.pop_front();}
+     pollResults=false;enabled=gpuStats.enabled==1;
+     reset=session!=timingSession;session=timingSession;}
+    if(reset){timer=GpuClock{};timer.totals.enabled=enabled;}
+    if(enabled)timer.poll(ctx.Get());
+    if(!data.empty())execute(data,enabled?&timer:nullptr);
+    if(enabled){
+     lock_guard<mutex> g(lock);
+     if(session==timingSession)gpuStats=timer.totals;
+    }
+    if(data.empty())continue;
     if(data.capacity()<=65536){
      lock_guard<mutex> g(lock);
      for(auto& slot:recycle)if(!slot.capacity()){slot.swap(data);break;}
@@ -788,7 +871,7 @@ static napi_value call(napi_env env,napi_callback_info ci){
    require(len!=36||v[8]<=1);
    auto e=make_unique<Engine>();e->init(*(HWND*)data,v[2],v[3],len>=24?v[4]:1,len>=24&&v[5]!=0,len>=32?v[7]:1,len==36&&v[8]);engine=e.release();
   }
-  if(op==10){
+  if(op==10&&n==1){
    ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
    ComPtr<IDXGIAdapter> gpu;check(factory->EnumAdapters(0,&gpu));
    napi_create_string_utf8(env,adapterName(gpu.Get()).c_str(),NAPI_AUTO_LENGTH,&out);return out;
@@ -820,16 +903,31 @@ static napi_value call(napi_env env,napi_callback_info ci){
    HRGN area=CreateRectRgn(0,0,v[2],v[3]);
    for(size_t i=4;i<len/4;i+=4){auto hole=CreateRectRgn(v[i],v[i+1],v[i+2],v[i+3]);CombineRgn(area,area,hole,RGN_DIFF);DeleteObject(hole);}
    if(!SetWindowRgn(e.hwnd,area,TRUE))DeleteObject(area);
+  }else if(op==10){
+   require(len==4);
+   uint32_t enable;memcpy(&enable,data,4);require(enable<=1);
+   {lock_guard<mutex> g(e.lock);
+    if(e.gpuStats.enabled!=int(enable)){
+     e.gpuStats=GpuStats{};e.gpuStats.enabled=int(enable);e.timingSession++;e.pollResults=true;
+    }}
+   e.ready.notify_one();
   }else if(op==7)e.refresh=true;
   else if(op==3)e.capture=true;
   else if(op==4){
    lock_guard<mutex> g(e.lock);
    napi_create_buffer_copy(env,e.shot.size(),e.shot.empty()?nullptr:e.shot.data(),nullptr,&out);e.shot.clear();return out;
   }
-  {lock_guard<mutex> g(e.lock);if(e.stop)throw runtime_error(e.error);}
+  GpuStats timing;
+  {lock_guard<mutex> g(e.lock);if(e.stop)throw runtime_error(e.error);
+   timing=e.gpuStats;
+   if(op==5&&timing.enabled==1){e.pollResults=true;e.ready.notify_one();}}
   napi_create_object(env,&out);
   auto stat=[&](const char* name,double value){napi_value val;napi_create_double(env,value,&val);napi_set_named_property(env,out,name,val);};
   stat("frames",e.frames);stat("draws",e.calls);stat("quads",e.quads);stat("pending",e.pending);
+  if(op==0||op==5||op==10){
+   stat("gpuTiming",timing.enabled);stat("gpuSamples",double(timing.samples));stat("gpuMs",timing.ms);
+   stat("gpuDraws",double(timing.draws));stat("gpuDropped",double(timing.dropped));
+  }
   stat("bc7",e.bc7);stat("bc7Supported",e.bc7Supported);stat("reusedBuffers",e.reusedBuffers);
   if(op==0){stat("msaaMask",e.msaaMask);stat("maxSide",D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);stat("aaBytes",double(e.aaBytes));}
   stat("requestedSamples",e.requested);stat("samples",e.sampleCount);

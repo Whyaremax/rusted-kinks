@@ -52,7 +52,7 @@ async function launch({platform='linux',display=':1',renderer='native',profile='
    return (op,bytes)=>{
     calls.push([op,bytes&&Buffer.from(bytes)]);
     if(op===0&&fail&&(platform==='linux'||bytes.readUInt32LE(16)!==1))throw Error('unavailable');
-    return op===8?0:{adapter:'test GPU'};
+    return op===8?0:{adapter:'test GPU',gpuTiming:0};
    };
   }
   return require(key);
@@ -95,6 +95,15 @@ test('Linux preserves Pixi on Wayland, invalid parent handles or failed Vulkan i
   const saved=await g.save({...options.defaults,renderer:'on12',samples:16});
   assert.equal(saved.renderer,'pixi');assert.equal(saved.samples,16);assert.equal(saved.portraits,false);
  }
+});
+test('frame timing uses a boolean switch and separate read on DX11 only',async()=>{
+ const {calls,kd11Output:out}=await launch({platform:'win32'});
+ await out.timing(true);await out.timing();await out.timing(false);
+ assert.deepEqual(calls.map(c=>c[0]),[0,10,5,10]);
+ assert.deepEqual([...calls[1][1]],[1,0,0,0]);
+ assert.deepEqual([...calls[3][1]],[0,0,0,0]);
+ assert.throws(()=>out.timing(2),/Invalid frame meter/);
+ assert.equal((await launch()).kd11Output.timing,undefined);
 });
 test('Windows keeps DX11 AA fallback and 11 on 12 selection',async()=>{
  const {calls,addons,switches,rustedGraphics:g}=await launch({platform:'win32',profile:'laptop',fail:true});

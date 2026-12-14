@@ -81,6 +81,45 @@ test('exact upload packing, swizzles, auxiliary sampling, promotion and release'
  }finally{dx(6)}
 });
 
+test('GPU timing is opt-in, counts completed frames only, and resets between sessions',{skip:disabled},async t=>{
+ const {dx,frame,send}=await open();
+ try{
+  const set=v=>dx(10,Buffer.from([v,0,0,0]));
+  assert.equal(typeof dx(10),'string','adapter name is still available');
+  assert.throws(()=>dx(10,Buffer.alloc(3)));
+  assert.throws(()=>set(2));
+  await send(words(1,3,1,1),Buffer.from([10,90,140,255]));
+  const control=await frame(screen(),sprite(3));
+  assert.equal(dx(5).gpuTiming,0);assert.equal(dx(5).gpuSamples,0);
+  assert.equal(set(1).gpuTiming,1);
+  await send(words(1,4,1,1),Buffer.from([40,50,60,255]));
+  assert.equal(dx(5).gpuSamples,0);
+  for(let i=0;i<12;i++)await send(screen(),sprite(3),sprite(4),words(6));
+  // A snapshot here also proves that instrumentation leaves the output alone.
+  assert(control.equals(await frame(screen(),sprite(3))));
+  let stats;
+  for(let i=0;i<100;i++){
+   stats=dx(5);
+   if(stats.gpuTiming===-1)return t.skip('timestamp queries unavailable');
+   if(stats.gpuSamples+stats.gpuDropped===13)break;
+   await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.equal(stats.gpuSamples+stats.gpuDropped,13);
+  assert(stats.gpuSamples>0);
+  assert.equal(stats.gpuDraws,stats.gpuSamples,'two sprites batch into one draw');
+  assert(Number.isFinite(stats.gpuMs)&&stats.gpuMs>0);
+  assert.equal(set(1).gpuSamples,stats.gpuSamples,'repeated enable keeps totals');
+  assert.equal(set(0).gpuTiming,0);
+  await send(screen(),sprite(4),words(6));
+  assert.equal(dx(5).gpuSamples,0);assert.equal(dx(5).gpuMs,0);
+  assert.equal(set(1).gpuDraws,0);
+  await send(screen(),sprite(3),words(6));
+  set(0);set(1);
+  await send(words(2,4));
+  assert.equal(dx(5).gpuSamples,0,'no late samples from a previous session');
+ }finally{dx(6)}
+});
+
 test('opt-in BC7 decodes on hardware and preserves pixels on target promotion',{skip:disabled},async t=>{
  const {dx,frame,send}=await open(true);
  try{

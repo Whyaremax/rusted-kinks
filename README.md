@@ -36,6 +36,16 @@ if you still see **KD Hybrid** here, those are settings left over from the older
 
 restart kd after changing graphics or performance settings. the `Running` line shows what you're using right now.
 
+### native dx11 in the dev build
+
+press **F9** to see fps or click **Frame meter** under Performance. press it again to close it. this one works right away.
+
+fps counts frames sent to the display. updates/s is how often kd runs. so if you're staring at your inventory and it says 0 fps while updates are still going, thats fine. the game is reusing the last frame.
+
+**Frame limit** on Desktop defaults to 60. click through 90, 120 and 144 to get to **Display**, which follows your display refresh rate. higher limits also run kd and mods more often, so expect more power usage.
+
+**Idle menus** is off by default. turn it on to check inventory and pause less often once the picture stops changing. input wakes it up. a mod that changes something on its own might take about a tenth of a second to show up. if you're writing one, `window.KDNative?.wake?.()` asks for a check on the next frame.
+
 since v0.1.7 mod will use folder ish look to seperate out the configs.
 
 ## so which renderer do i use?

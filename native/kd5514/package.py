@@ -17,7 +17,7 @@ source = base / 'overlay' / 'app'
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
 for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js',
              'game-source.cjs', 'frame-patches.cjs', 'save-queue.cjs', 'texture-pool.js', 'atlas-lifetime.js',
-             'reports.js', 'scene.js', 'upload-worker.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
+             'reports.js', 'scene.js', 'upload-worker.js', 'power.js', 'meter.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
     files[key] = source / key
 native = 'rusted-kinks/' + ('kdvk.node' if linux else 'kd11-aa.node')

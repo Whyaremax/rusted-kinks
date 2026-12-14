@@ -3,7 +3,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const src=fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/power.js'),'utf8');
-function preset(mode,native=false){
+function preset(mode,native=false,fps){
  let now=5;
  const listeners={};
  const update={last:1,minFPS:10,maxFPS:native?60:0,add(callback){this.tick=callback}};
@@ -19,7 +19,7 @@ function preset(mode,native=false){
   KDModelResolutionListIndex:2,KDResolutionListIndex:2,KDModelResolution:2,KDResolution:2,resolution:2,
   PIXIWidth:2000,PIXIHeight:1000
  };
- if(native)context.kd11Output={mode};
+ if(native)context.kd11Output={mode,fps};
  vm.runInNewContext(src,context);
  const rates=()=>[update.maxFPS,screen.maxFPS];
  return {context,screen,update,rates,listeners,after(ms){now+=ms;update.tick();return rates()}};
@@ -53,6 +53,11 @@ test('another mod can set lower caps, even during a session',()=>{
  screen.maxFPS=24;update.maxFPS=45;
  assert.deepEqual(after(100),[45,24]);assert.deepEqual(after(1500),[30,24]);
  context.KinkyDungeonState='Menu';assert.deepEqual(after(100),[45,24]);
+});
+test('native desktop can follow the panel or use a higher explicit cap',()=>{
+ for(const n of [0,90,120,144])assert.deepEqual(preset('desktop',true,n).rates(),[n,n]);
+ assert.deepEqual(preset('laptop',true,144).after(0),[60,60]);
+ assert.deepEqual(preset('desktop',true,999).rates(),[60,60]);
 });
 test('desktop leaves both clocks, textures and renderer unchanged',()=>{
  for(const native of [true,false]){

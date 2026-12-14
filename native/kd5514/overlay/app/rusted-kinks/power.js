@@ -3,6 +3,10 @@
 (()=>{
  'use strict';
  const native=typeof kd11Output!=='undefined';
+ if(native&&kd11Output.mode==='desktop'&&[0,90,120,144].includes(kd11Output.fps)&&typeof PIXIapp!=='undefined'){
+  for(const ticker of [PIXI.Ticker.shared,PIXIapp.ticker])
+   if(ticker.maxFPS===60)ticker.maxFPS=kd11Output.fps;
+ }
  const mode=native?kd11Output.mode:document.currentScript?.dataset?.mode||globalThis.KDLabPower;
  if(!['laptop','battery'].includes(mode)||globalThis.KDPlayPower||typeof PIXIapp==='undefined'||
     (!native&&globalThis.PIXI?.VERSION!=='7.2.1'))return;

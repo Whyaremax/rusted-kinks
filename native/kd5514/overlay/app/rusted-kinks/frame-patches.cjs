@@ -48,7 +48,11 @@ function character(s){
   'rkFlatPlanes=PIXI.VERSION==="7.2.1"&&PIXI.Buffer?new WeakMap():null,'+
   'rkBufferUpdate=PIXI.Buffer?.prototype.update,rkUpdatePlane='+
   updatePlane.toString().replace(/\s*\n\s*/g,' ')+';';
- return s.replace('if (StruggleAnimation) {',
+ // Keep KD's independent rollback copy while textures load, avoiding
+ // a temporary pair for each sprite.
+ return s.replace('for (let entry of Container.SpriteList) {\n            oldSpriteList.set(entry[0], entry[1]);\n        }',
+   'Container.SpriteList.forEach((sprite,key)=>{\n            oldSpriteList.set(key,sprite);\n        });')
+  .replace('if (StruggleAnimation) {',
    'if (StruggleAnimation) { const rkPoses=MC.Poses, rkIdle=!KDSubmeshEditor&&rkPoses&&ModelGetMaxMeshWarp===rkWarpBase&&KDSubmeshEditorApply===rkEditBase&&!Object.keys(rkPoses).some(p=>MeshWarps[p]);')
   .replace('let MaxWarp = ModelGetMaxMeshWarp(', 'let MaxWarp = rkIdle&&MC.Poses===rkPoses ? "" : ModelGetMaxMeshWarp(')
   .replace('buffer.update();','rkUpdatePlane(buffer);')+' '+helpers;
@@ -65,10 +69,20 @@ function tooltip(s){
    .replace('Math.max(...ttLines.map((l) => l.w))','ttWidth');
 }
 
+function layerVisibility(s){
+ // Some layers test the same pose list for both hiding and inclusion.
+ // Keep one list only within this layer. Property and prefix checks can
+ // run mod hooks, so discard it before crossing either of those paths.
+ return s.replace('let prop = null;', 'let prop = null, rkPoseKeys;')
+  .replaceAll('if (Model.Properties) {', 'if (Model.Properties) { rkPoseKeys=undefined;')
+  .replace('if (Layer.HidePrefixPose) {', 'if (Layer.HidePrefixPose) { rkPoseKeys=undefined;')
+  .replaceAll('for (let p of Object.keys(Poses)) {','for (let p of (rkPoseKeys??=Object.keys(Poses))) {');
+}
+
 function sprites(s){
  // Walk the same Map in insertion order, including deletes during callbacks.
  // Avoid allocating a pair for each sprite on every frame.
- return s.replace(/for \(let sprite of (\w+)\.entries\(\)\) \{/, '$1.forEach((sprite,key)=>{')
+ return s.replace(/for \(let sprite of ([\w.]+)\.entries\(\)\) \{/, '$1.forEach((sprite,key)=>{')
   .replaceAll('sprite[0]','key').replaceAll('sprite[1]','sprite')
   .replace('    }\n    if (cull)','    });\n    if (cull)');
 }
@@ -103,6 +117,7 @@ const changes=[
  ['DrawRectKD','363c851c2af6d288',primitive],
  ['FillCircleBarKD','06ae600fce6814f6',primitive],
  ['DrawCharacter','16aaebd012293682',character],
+ ['ModelDrawLayer','2d5a4a0ee6a35833',layerVisibility],
  ['KDDraw','ab634df03270d7c1',s=>s.replace(
   'for (let [k, v] of Object.entries(options)) {',
   'for (let k of Object.keys(options)) { const v=options[k];')],
@@ -110,6 +125,7 @@ const changes=[
   'if (KinkyDungeonVisionGet(RX, RY) > 0\n                    && (KinkyDungeonTilesGet(loc) && rows[RY][RX] == "A" || KinkyDungeonTilesGet(loc) && rows[RY][RX] == "M")',
   'if ((rows[RY][RX] == "A" || rows[RY][RX] == "M")\n                    && KinkyDungeonVisionGet(RX, RY) > 0 && KinkyDungeonTilesGet(loc)')],
  ['KDCullModelContainers','c7139c8b409ca665',models],
+ ['KDCullModelContainerContainer','17cabde00588cc63',sprites],
  ['KDCullSprites','2466341671bc8cc3',sprites],
  ['KDCullSpritesList','921b39ff948b9c7a',sprites],
  ['KinkyDungeonDrawEnemiesHP','008e95374811a0c3',tooltip],

@@ -68,6 +68,18 @@ test('graphics and performance folders preserve independent preferences and gate
  assert.match(m.notes.join(' '),/Restart/);
  m.select('Graphics');assert(!m.row('profile'));assert(m.row('portraits').block());
 });
+test('old profiles keep normal pacing and only native desktop offers higher caps',async()=>{
+ const {fps,idleFrames,...old}={...defaults,renderer:'native'};
+ assert.deepEqual(validate(old),{...old,fps:60,idleFrames:false});
+ assert.throws(()=>validate({...old,fps:5000}));
+ assert.throws(()=>validate({...old,idleFrames:1}));
+ const m=menu(validate(old));m.select('Performance');
+ for(const n of [90,120,144,0,60]){await m.click('fps');assert.equal(m.saved.fps,n)}
+ await m.click('idleFrames');assert.equal(m.saved.idleFrames,true);
+ await m.click('profile');assert(m.row('fps').block());
+ const linux=menu(defaults,{nativeBackend:'vulkan'});linux.select('Performance');
+ for(const key of ['fps','idleFrames','meter'])assert(!linux.row(key));
+});
 test('late Hybrid registration uses the original controls and settings key, including after reload',()=>{
  const m=menu(),registry=m.KDModConfigs;
  registry.KDHybrid=[{type:'boolean',refvar:'adaptiveFramePacing'}];

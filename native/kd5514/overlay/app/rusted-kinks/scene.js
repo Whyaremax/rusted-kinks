@@ -6,6 +6,17 @@
 const outputScale=kd11Output.mode==='desktop'?2:1;
 const diag=window.KDNative={errors:[],misses:[],filters:{},stats:{},quiet:0,workerUploads:0,workerFallbacks:0,skipped:0,stage:0,ms:0,bytes:0};
 diag.power=kd11Output.mode;
+diag.rest=diag.updates=diag.updateMs=0;
+// Wait for sustained *identical* frames, never just a stationary player.
+// The game ticker is independent. A mod can explicitly wake the screen
+// after direct display-list edits, otherwise the next probe will see them.
+let activity=0;
+function wakeScreen(){activity++}
+diag.wake=wakeScreen;
+if(kd11Output.idleFrames){
+ for(const event of ['pointermove','pointerdown','pointerup','pointercancel','wheel','keydown','keyup','input','blur','touchstart','touchend'])
+  addEventListener(event,wakeScreen,{capture:true,passive:true});
+}
 const error=e=>{if(diag.errors.length<8)diag.errors.push(String(e?.stack||e).slice(0,750));};
 addEventListener('error',e=>error(e.error||e.message));addEventListener('unhandledrejection',e=>error(e.reason));
 const textures=Object.create(null),bases=Object.create(null),cache=new Map(),loads=new Map(),aliases=new Map();
@@ -61,7 +72,7 @@ class BaseTexture{
   this._glTextures={};this.textureCacheIds=[];this.setSize(opts.width??(source?.width||0)/this.resolution,opts.height??(source?.height||0)/this.resolution);
  }
  setSize(w,h){this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0}
- update(){this.dirty=true;this.revision=(this.revision||0)+1}
+ update(){this.dirty=true;this.revision=(this.revision||0)+1;wakeScreen()}
  dispose(){if(this.sent){release.push(this.id);active.delete(this);this.sent=false}}
  destroy(){if(this.labelKey)retireLabel(this);this.dispose();this.destroyed=true;this.valid=false;this.resource.source=null}
 }
@@ -127,7 +138,7 @@ Texture.WHITE=Texture.from(dot);Texture.EMPTY=Texture.from(canvas(1,1));
 function loadImage(img,url){
  return new Promise((resolve,reject)=>{
   if(String(url).startsWith('rkasset:'))img.crossOrigin='anonymous';
-  img.onload=()=>resolve(img);img.onerror=()=>reject(Error('Could not load '+url));img.src=url;
+  img.onload=()=>{wakeScreen();resolve(img)};img.onerror=()=>reject(Error('Could not load '+url));img.src=url;
  });
 }
 async function atlas(url,scaleMode,linked=false){
@@ -388,6 +399,9 @@ function bind(b,w,h,clear){
 // Keep full precision for inputs to corner and colour calculations. UVs
 // and clips go directly to the GPU, so the prior float32 values suffice.
 const scenes=new WeakMap(),keySize=8;
+// Flag 1 has ordinary transformed keys. Flags 2 and up reused their slot
+// this frame. A shape run replaces those keys with untransformed inputs.
+const reused=2,runHead=3,runBody=4;
 let scene;
 function beginSceneCache(renderer,board){
  const last=board?renderer.lastBoard:renderer.last;
@@ -460,7 +474,7 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,shape=null,light=0,fog=0,
   if(!corners&&!light&&!fog&&fx===baseFX&&typeof tint==='number'&&!(o instanceof SimplePlane)){
    const id=part?part.id:b.id;
    const n=(pos-scene.start)/34,i=n*keySize,keys=scene.keys;
-   if(scene.flags[n]&&stream[pos+1]===id&&stream[pos+2]===((o.blendMode||0)&3)&&
+   if(scene.flags[n]&&scene.flags[n]<=reused&&stream[pos+1]===id&&stream[pos+2]===((o.blendMode||0)&3)&&
       stream[pos+3]===(b.scaleMode?1:0)&&stream[pos+26]===(b.framebuffer?0:1)&&stream[pos+29]===rotate&&
       keys[i]===ax&&keys[i+1]===ay&&keys[i+2]===bx&&keys[i+3]===by&&keys[i+4]===cx&&keys[i+5]===cy&&
       keys[i+6]===tint&&keys[i+7]===alpha&&
@@ -468,7 +482,7 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,shape=null,light=0,fog=0,
       stream[pos+16]===Math.fround(U)&&stream[pos+17]===Math.fround(V)&&
       stream[pos+22]===Math.fround(clip[0])&&stream[pos+23]===Math.fround(clip[1])&&
       stream[pos+24]===Math.fround(clip[2])&&stream[pos+25]===Math.fround(clip[3])){
-    scene.flags[n]=2;scene.reusedWords+=34;counts.hits++;pos+=34;return;
+    scene.flags[n]=reused;scene.reusedWords+=34;counts.hits++;pos+=34;return;
    }
    keys[i]=ax;keys[i+1]=ay;keys[i+2]=bx;keys[i+3]=by;keys[i+4]=cx;keys[i+5]=cy;
    keys[i+6]=tint;keys[i+7]=alpha;
@@ -678,6 +692,49 @@ function drawSprite(o,m,a,clip,fx,p){
   }
  }
 }
+// One arc can be 48 rotated quads. After a fully visible run matches,
+// compare the shared transform and clip once, then just the public fields
+// of each segment. This still observes direct edits by mods. Seven values
+// per segment plus a 12-value header fit in the existing eight-key slots.
+function drawShapes(o,m,a,clip,fx){
+ const shapes=o.shapes,len=shapes.length,b=Texture.WHITE.baseTexture;
+ const eligible=scene&&len>=12&&pos+len*34<=scene.end&&fx===baseFX&&b.valid&&
+  !b.framebuffer&&o instanceof Graphics&&Array.isArray(shapes)&&shapes[Symbol.iterator]===Array.prototype.values;
+ const n=eligible?(pos-scene.start)/34:0,i=n*keySize;
+ const keys=eligible&&scene.keys,prior=eligible&&scene.reusedWords;
+ if(eligible&&scene.flags[n]===runHead&&keys[i]===len&&
+    stream[pos+1]===b.id&&stream[pos+2]===((o.blendMode||0)&3)&&stream[pos+3]===(b.scaleMode?1:0)&&
+    keys[i+1]===a&&keys[i+2]===m.a&&keys[i+3]===m.b&&keys[i+4]===m.c&&keys[i+5]===m.d&&
+    keys[i+6]===m.tx&&keys[i+7]===m.ty&&keys[i+8]===clip[0]&&keys[i+9]===clip[1]&&
+    keys[i+10]===clip[2]&&keys[i+11]===clip[3]){
+  let j=0;
+  for(let k=i+12;j<len;j++,k+=7){
+   const r=shapes[j];
+   if(keys[k]!==r.x||keys[k+1]!==r.y||keys[k+2]!==r.w||keys[k+3]!==r.h||
+      keys[k+4]!==r.tint||keys[k+5]!==r.alpha||keys[k+6]!==r.rot)break;
+  }
+  if(j===len){
+   b.used=clock;if(!b.sent||b.dirty)uploads.add(b);
+   scene.reusedWords+=len*34;pos+=len*34;counts.hits+=len;counts.shapeHits+=len;
+   return;
+  }
+ }
+ for(const r of shapes)quad(b,o,m,0,0,0,0,0,0,1,1,0,a,clip,fx,r);
+ // A cull, invalid segment or miss keeps the regular per-slot path.
+ if(!eligible||scene.reusedWords-prior!==len*34)return;
+ scene.flags.fill(runBody,n,n+len);
+ keys[i]=len;keys[i+1]=a;keys[i+2]=m.a;keys[i+3]=m.b;keys[i+4]=m.c;keys[i+5]=m.d;
+ keys[i+6]=m.tx;keys[i+7]=m.ty;
+ keys[i+8]=clip[0];keys[i+9]=clip[1];keys[i+10]=clip[2];keys[i+11]=clip[3];
+ for(let j=0,k=i+12;j<len;j++,k+=7){
+  const r=shapes[j];
+  if(!Number.isFinite(r.x)||!Number.isFinite(r.y)||!Number.isFinite(r.w)||!Number.isFinite(r.h)||
+     !Number.isFinite(r.tint)||!Number.isFinite(r.alpha)||!Number.isFinite(r.rot))return;
+  keys[k]=r.x;keys[k+1]=r.y;keys[k+2]=r.w;keys[k+3]=r.h;
+  keys[k+4]=r.tint;keys[k+5]=r.alpha;keys[k+6]=r.rot;
+ }
+ scene.flags[n]=runHead;
+}
 function traverse(o,p,a,clip,fx,board){
  if(!o||!o.visible||!o.renderable||o.isMask||o.destroyed||o.alpha<=0)return;
  const m=o.matrix(p);a*=o.alpha;o.worldAlpha=a;
@@ -691,22 +748,20 @@ function traverse(o,p,a,clip,fx,board){
  }
  fx=effects(o===board?.skip?null:o.filters,fx);
  if(o instanceof Sprite)drawSprite(o,m,a,clip,fx,p);
- if(o.shapes){
-  for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,0,0,0,0,0,0,1,1,0,a,clip,fx,r);
- }
+ if(o.shapes)drawShapes(o,m,a,clip,fx);
  if(o.sortableChildren&&o.sortDirty)o.sortChildren();
  for(const child of o.children)traverse(child,m,a,clip,fx,board);
 }
 
 let pending=0,delivery=Promise.resolve();
 const dirty=new Set();
-const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0,hits:0,misses:0};
+const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0,hits:0,misses:0,shapeHits:0};
 function same(start,prior,cache){
  if(!prior||prior.length!==pos-start)return false;
  for(let i=0;i<7;i++)if(prior[i]!==stream[start+i])return false;
  if(cache?.reusedWords===prior.length-7)return true;
  for(let i=7;i<prior.length;i+=34){
-  if(cache&&cache.flags[(i-7)/34]===2)continue;
+  if(cache&&cache.flags[(i-7)/34]>=reused)continue;
   for(let k=i;k<i+34;k++)if(prior[k]!==stream[start+k])return false;
  }
  return true;
@@ -746,7 +801,10 @@ function boardCache(begin,renderer){
 function stageCache(start,renderer){
  const cache=endSceneCache();
  const first=start+7,last=renderer.last,end=pos,s=outputScale;
- const boxes=[];
+ // Up to six disjoint screen rectangles. Reuse their coordinates across
+ // frames, including repeated merges while a moving map invalidates tiles.
+ const boxes=renderer.damage??=new Int32Array(6*4);
+ let used=0;
  // Compute the union of the old and new locations without joining distant changes.
  // Each rectangle is disjoint, so transparent foreground pixels blend just once.
  let full=!last||diag.forceFull,changed=full;
@@ -758,17 +816,19 @@ function stageCache(start,renderer){
   let r=Math.min(2000*s,Math.ceil(Math.min(v[i+24],map?map[2]:Math.max(v[i+6],v[i+8],v[i+10],v[i+12]))*s)+2);
   let b=Math.min(1000*s,Math.ceil(Math.min(v[i+25],map?map[3]:Math.max(v[i+7],v[i+9],v[i+11],v[i+13]))*s)+2);
   if(l>=r||t>=b)return;
-  for(let j=0;j<boxes.length;){
-   const q=boxes[j];
-   if(l>q[2]+8||t>q[3]+8||r<q[0]-8||b<q[1]-8){j++;continue}
-   l=Math.min(l,q[0]);t=Math.min(t,q[1]);r=Math.max(r,q[2]);b=Math.max(b,q[3]);
-   boxes.splice(j,1);j=0;
+  if(!Number.isFinite(l+t+r+b)){full=true;return}
+  for(let j=0;j<used;){
+   if(l>boxes[j+2]+8||t>boxes[j+3]+8||r<boxes[j]-8||b<boxes[j+1]-8){j+=4;continue}
+   if(l>=boxes[j]&&t>=boxes[j+1]&&r<=boxes[j+2]&&b<=boxes[j+3])return;
+   l=Math.min(l,boxes[j]);t=Math.min(t,boxes[j+1]);r=Math.max(r,boxes[j+2]);b=Math.max(b,boxes[j+3]);
+   if(j+4<used)boxes.copyWithin(j,j+4,used);
+   used-=4;j=0;
   }
-  boxes.push([l,t,r,b]);
-  if(boxes.length>6||(r-l)*(b-t)>950000*s*s)full=true;
+  if(used===boxes.length||(r-l)*(b-t)>950000*s*s){full=true;return}
+  boxes[used++]=l;boxes[used++]=t;boxes[used++]=r;boxes[used++]=b;
  };
  const match=(i,j)=>{
-  if(i-first!==j||!cache||cache.flags[j/34]!==2)
+  if(i-first!==j||!cache||!(cache.flags[j/34]>=reused))
    for(let k=0;k<34;k++)if(stream[i+k]!==last[j+k])return false;
   if(dirty.size&&depends(i)){extent(stream,i);extent(last,j)}
   return true;
@@ -794,15 +854,18 @@ function stageCache(start,renderer){
  const previous=renderer.lastPlanes;
  renderer.lastPlanes=planeBoxes;
  planeBoxes=previous||new Map();planeBoxes.clear();
- if(full||boxes.reduce((area,[l,t,r,b])=>area+(r-l)*(b-t),0)>950000*s*s){
+ let area=0;
+ for(let i=0;i<used;i+=4)area+=(boxes[i+2]-boxes[i])*(boxes[i+3]-boxes[i+1]);
+ if(full||area>950000*s*s){
   if(diag.forceFull)for(let i=first+29;i<end;i+=34)if(stream[i]===-1)stream[i]=-2;
   counts.full++;return;
  }
- if(!boxes.length){pos=first;stream[start+6]=0;counts.reused++;return}
+ if(!used){pos=first;stream[start+6]=0;counts.reused++;return}
  counts.partial++;pos=start;
- if(boxes.length>1)counts.multiple++;
+ if(used>4)counts.multiple++;
  const v=renderer.last;
- for(const [l,t,r,b] of boxes){
+ for(let j=0;j<used;j+=4){
+  const l=boxes[j],t=boxes[j+1],r=boxes[j+2],b=boxes[j+3];
   bind(null,2000,1000,2);reserve(4);
   stream[pos++]=l;stream[pos++]=t;stream[pos++]=r;stream[pos++]=b;
   for(let i=0;i<v.length;i+=34){
@@ -936,7 +999,7 @@ async function send(queue,bytes){
  finally{pending--}
 }
 let refresh=true;
-const invalidate=()=>{refresh=true};
+const invalidate=()=>{refresh=true;wakeScreen()};
 kd11Output.onRefresh?.(invalidate);
 for(const event of ['resize','focus','pageshow'])addEventListener(event,invalidate);
 document.addEventListener?.('visibilitychange',invalidate);
@@ -946,7 +1009,7 @@ function bounds(view){
  // A child HWND sits above Chromium even when the DOM backdrop has a high
  // z-index. Cut out the whole report, including its dimmed background.
  if(document.getElementById('kinky-dungeon-crash-report'))a.push(0,0,Math.ceil(a[2]),Math.ceil(a[3]));
- else for(const el of document.querySelectorAll('input, textarea, select, button, dialog[open], .custom-select, .kd-hybrid-compatibility-dialog, #kt-connection-dialog, #kt-host-dialog, #kt-panel, [role=dialog]')){
+ else for(const el of document.querySelectorAll('input, textarea, select, button, dialog[open], .custom-select, .kd-hybrid-compatibility-dialog, #kt-connection-dialog, #kt-host-dialog, #kt-panel, #rk-frame-meter, [role=dialog]')){
   const b=el.getBoundingClientRect();
   if(b.width&&b.height&&getComputedStyle(el).visibility!=='hidden')a.push((b.left-r.x)*d,(b.top-r.y)*d,(b.right-r.x)*d,(b.bottom-r.y)*d);
  }
@@ -1018,7 +1081,9 @@ class Renderer{
    traverse(o,identity,1,clip,baseFX,pass);
    for(const b of uploads)dirty.add(b.id);
    stageCache(startScreen,this);
-   if(clock%12===1)bounds(this.view);
+   if(clock%12===1||(kd11Output.idleFrames&&start>=this.checkBoundsAt)){
+    bounds(this.view);this.checkBoundsAt=start+200;
+   }
    trimImages(start);if(labels.size)trimLabels();
    if(clock%180===0)for(const b of active)if(!b.framebuffer&&clock-b.used>3600){
     if(pages.delete(b))b.destroy();else b.dispose();
@@ -1060,7 +1125,10 @@ class Ticker{
   }else this.due=t+interval;
   this.interval=interval;
   this.deltaMS=t-(this.last??t-16.67);this.last=t;this.FPS=1000/this.deltaMS;
+  const measure=diag.measuring&&this===Ticker.shared;
+  const start=measure?performance.now():0;
   for(const [fn,context] of this.tasks)fn.call(context,this.deltaMS*.06);
+  if(measure){diag.updates++;diag.updateMs+=performance.now()-start}
   // Power management can change the cap *inside* the shared update. Use
   // this frame as the origin, just as the following display tick does.
   const next=this.maxFPS>0?1000/this.maxFPS:0;
@@ -1070,10 +1138,38 @@ class Ticker{
  }
 }
 Ticker.shared=new Ticker();
+// Only automatically scheduled screen draws may rest. Keep explicit render()
+// calls, offscreen work, animation and the dungeon itself at their normal rate.
+function scheduledRender(){
+ const screen=typeof KinkyDungeonDrawState==='undefined'?null:KinkyDungeonDrawState;
+ if(!kd11Output.idleFrames||typeof KinkyDungeonState==='undefined'||KinkyDungeonState!=='Game'||
+    (screen!=='Inventory'&&screen!=='Restart')||typeof KinkyDungeonCurrentTick==='undefined'||
+    refresh||pos||pending||release.length||uploads.size||dirty.size||diag.forceFull){
+  this.stillSince=undefined;
+  return this.render();
+ }
+ const now=performance.now();
+ if(this.activity!==activity||this.turn!==KinkyDungeonCurrentTick||this.screen!==screen){
+  this.activity=activity;this.turn=KinkyDungeonCurrentTick;this.screen=screen;
+  this.stillSince=undefined;
+ }
+ if(this.stillSince!==undefined&&now-this.stillSince>=500&&now<this.probeAt){
+  diag.rest++;return;
+ }
+ const before=diag.quiet;
+ this.render();
+ if(before===diag.quiet)this.stillSince=undefined;
+ else{
+  this.stillSince??=now;
+  this.probeAt=now+100;
+ }
+}
 class Application{
  constructor(opts){
   this.stage=new Container();this.view=document.createElement('canvas');this.renderer=new Renderer(this.view,opts);
-  this.ticker=new Ticker();this.ticker.add(this.render,this);
+  this.ticker=new Ticker();
+  this.ticker.add(kd11Output.idleFrames?scheduledRender:this.render,this);
+  if(kd11Output.timing)diag.refreshBounds??=()=>{invalidate();bounds(this.view)};
   const tick=t=>{try{Ticker.shared.tick(t);this.ticker.tick(t)}catch(e){error(e)}};
 
    const frame=t=>{requestAnimationFrame(frame);tick(t)};
