@@ -3,18 +3,8 @@
 const {ipcMain,app}=require('electron');
 
 const fs=require('node:fs'),path=require('node:path');
-const {protocol}=require('electron');
 const {randomUUID}=require('node:crypto');
 const root='rkasset://local/'+randomUUID()+'/';
-protocol.registerSchemesAsPrivileged([{scheme:'rkasset',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}}]);
-exports.page=html=>html.replace('./out/main.js',root+'game.js');
-app.whenReady().then(()=>protocol.handle('rkasset',request=>{
- if(request.url===root+'game.js'){
-  const original=fs.readFileSync(path.join(app.getAppPath(),'out/main.js'),'utf8');
-  return new Response(require('./loader.cjs')(original),{headers:{'Content-Type':'application/javascript'}});
- }
- return exports.route(request.url)||new Response(null,{status:404});
-}));
 let prefix,archives,owner,serial=0;
 const pending=new Map();
 exports.install=check=>{

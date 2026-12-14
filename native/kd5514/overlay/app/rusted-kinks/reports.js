@@ -10,7 +10,7 @@
  };
  for(const name of turns?.installed||[])watch(name,()=>g[name]);
  for(const name of ['DrawCharacterModels','RenderMCSubmeshes','KDClearContainer',
-    'KDPurgeFilterSprites','KDCullRTList','UpdateModels']){
+    'KDPurgeFilterSprites','KDCullRTList','UpdateModels','KDGetRenderTexture','KDTickRTCache','KDCullPreloadedAssets']){
   if(/^(RK|KDPlay)/.test(g[name]?.name||''))watch(name,()=>g[name]);
  }
  if(running?.renderer==='native'){
@@ -33,7 +33,7 @@
  function annotate(report){
   if(typeof report!=='string')return report;
   sample('unknown');
-  const lines=[marker,'Rusted Kinks | '+(running?.renderer||'unknown')+' | '+(running?.profile||'unknown')+
+  const lines=[marker,'Rusted Kinks 0.1.7.3 | '+(running?.renderer||'unknown')+' | '+(running?.profile||'unknown')+
    ' | WASM queue '+(turns?.wasm?'on':'off')];
   for(const [label,names] of changes)
    lines.push('Rusted Kink tainted by '+label+' (changed hooks: '+[...names].join(', ')+')');

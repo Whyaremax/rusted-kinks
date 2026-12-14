@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+// Use the unmodified KD bundle as a reference, without distributing it.
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const patch=require('./overlay/app/rusted-kinks/frame-patches.cjs');
+const file=process.env.KD_GAME_JS||path.resolve(__dirname,'../../../../resources/app/out/main.js');
+const opt=fs.existsSync(file)?{}:{skip:'Set KD_GAME_JS to the KD 5.5.14 bundle'};
+const source=opt.skip?'':fs.readFileSync(file,'utf8'),patched=patch(source);
+function part(s,name){
+ const start=s.indexOf('\nfunction '+name+'(')+1;
+ assert.ok(start);
+ return s.slice(start,s.indexOf('\n}',start)+2);
+}
+test('5.5.14 frame changes are line stable and skip changed implementations',opt,()=>{
+ new vm.Script(patched);
+ assert.equal(patched.split('\n').length,source.split('\n').length);
+ assert.ok(patch(patched)===patched);
+ for(const name of ['KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
+   'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList']){
+  const fn=part(source,name);
+  assert.ok(part(patched,name)!==fn,name);
+  const changed='\n'+fn.replace('{','{ /* changed */');
+  assert.ok(patch(changed)===changed);
+ }
+});
+test('loading overlay waits for either queue, exits on an empty frame',opt,()=>{
+ const fn=part(patched,'KinkyDungeonDrawGame');
+ const src=fn.slice(0,fn.indexOf('    KDCurrentEnemyTooltip'))+'return true;}';
+ const q={KDShowLoading:true,KDAssetsLoading:{},KDAtlasesLoading:{},PIXIWidth:1,PIXIHeight:1,
+  TextGet(){},DrawTextFitKD(){},FillRectKD(){},KDBaseWhite:1,KDBaseBlack:0,kdcanvas:{},kdpixisprites:{}};
+ vm.runInNewContext(src,q);
+ for(const pending of [q.KDAssetsLoading,q.KDAtlasesLoading]){
+  pending.Key=true;
+  assert.equal(q.KinkyDungeonDrawGame(),undefined);
+  assert.equal(q.KDShowLoading,true);
+  delete pending.Key;
+ }
+ assert.equal(q.KinkyDungeonDrawGame(),true);
+ assert.equal(q.KDShowLoading,false);
+});
+test('wardrobe output matches KD across filters, special tabs and mod additions',opt,()=>{
+ function run(s){
+  const g={KDWardrobeCategories:['a','b'],KDModelList_Categories_viewindex:{},KDModelList_Toplevel_viewindex:{},
+   KDModelList_Sublevel_viewindex:{},KinkyDungeonPlayer:{},KDCategoryFilterSpecial:{},KDModelListFilter:'',
+   KDWardrobeIsNonRestraint_OrDebug:()=>true,KDWardrobeIsItemVisible:()=>true,KDModelWardrobeTabs:()=>['b'],
+   TextGet:s=>s,ModelDefs:{First:{Name:'First',TopLevel:true},Last:{Name:'Last',TopLevel:true,WardrobePriority:4},
+     Child:{Name:'Child',Parent2:['Last'],WardrobeItemPriority:4}}};
+  vm.runInNewContext(part(s,'KDUpdateModelList'),g);
+  const results=[];
+  for(const filter of ['','Last','child','','special']){
+   if(filter==='special')g.KDCategoryFilterSpecial.b=()=>true;
+   g.KDModelListFilter=filter==='special'?'':filter;
+   g.KDUpdateModelList();
+   results.push([[...g.KDModelList_Toplevel],[...g.KDModelList_Sublevel]]);
+   g.ModelDefs.Extra={Name:'Extra',Parent:'Last',WardrobeItemPriority:2};
+  }
+  return results;
+ }
+ assert.deepEqual(run(patched),run(source));
+});
+test('culling hides unused sprites, preserves active ones and expires models in order',opt,()=>{
+ function run(s){
+  let time=2;
+  const events=[],sprites=new Map();
+  for(const id of [1,2,3])sprites.set(id,{visible:true,destroy(){events.push(id)}});
+  const g={kdSpritesDrawn:new Map([[1,true]]),kdpixisprites:sprites,KDForceAllCull:false,
+   KDlastCull:new Map(),CommonTime:()=>time,KDGetCullTime:()=>10,kdprimitiveparams:new Map(),
+   KDPurgeSpriteRelatedFilters(){},KDTickRTCache(){events.push('tick')},
+   KDModelContainerTimeout:60000,KDModelContainerContainerTimeout:30000,KDCurrentModels:new Map(),
+   KDClearContainer(){events.push('trim')},KDClearModel(k){g.KDCurrentModels.delete(k);events.push(k)}};
+  for(const [key,t] of [['expired',0],['old',45000],['current',60000]])
+   g.KDCurrentModels.set(key,{lastDrawn:t,Containers:new Map([['c',{}]]),ContainersDrawn:new Map(),
+    Update:new Set(),ForceUpdate:new Set(),Refresh:new Set(),Mods:new Map(),EndMods:new Map()});
+  vm.runInNewContext(['KDCullSprites','KDCullModelContainers'].map(name=>part(s,name)).join('\n'),g);
+  g.KDCullSprites();
+  events.push(sprites.get(2).visible);
+  time=60000;g.KDCullSprites();g.KDCullModelContainers(time,false);
+  return [events,[...sprites.keys()],[...g.KDCurrentModels.keys()]];
+ }
+ assert.deepEqual(run(patched),run(source));
+});
+test('tooltip bounds match for Latin, CJK and custom names',opt,()=>{
+ function run(s,faction,cjk,custom){
+  const fn=part(s,'KinkyDungeonDrawEnemiesHP');
+  const end=fn.indexOf('FillRectKD(kdcanvas, kdpixisprites, "enemyhovertooltipbg"');
+  const slice=fn.slice(fn.lastIndexOf('let flatOff = 0;',end),end);
+  assert.ok(end>0&&slice.includes('ttX'));
+  return vm.runInNewContext(slice+'JSON.stringify([ttTop,ttBottom,ttW,yboost])',{
+    faction,enemy:{Enemy:{name:'A'},CustomName:custom},KinkyDungeonHiddenFactions:new Set(),KinkyDungeonTooltipFactions:[],
+    canvasOffsetX:11,canvasOffsetY:10,xx:4,yy:3,CamX:1,CamY:2,yboost:0,KinkyDungeonGridSizeDisplay:80,
+    CharacterCheckerHasCJK:()=>cjk,CharacterCheckerGetLength:s=>s.length*2,DrawTextFitKD(){},DrawTextKD(){},
+    KDBaseWhite:0,TextGet:x=>x
+  });
+ }
+ for(const f of ['A',null])for(const c of [true,false])for(const n of ['example',null])
+  assert.equal(run(source,f,c,n),run(patched,f,c,n));
+});
+test('flat Pixi planes invalidate on change, replacement, editor and mod update hooks',opt,()=>{
+ const start=patched.indexOf('var rkWarpBase=');
+ assert.ok(start>0);
+ const setup=patched.slice(start,patched.indexOf('\n',start));
+ class Buffer{
+  constructor(){this._updateID=0;this.data=new Float32Array(8)}
+  update(){this._updateID++}
+ }
+ const g={PIXI:{VERSION:'7.2.1',Buffer},Float32Array,KDSubmeshEditor:false,
+  ModelGetMaxMeshWarp(){},KDSubmeshEditorApply(){}};
+ vm.runInNewContext(setup,g);
+ const b=new Buffer();
+ g.rkUpdatePlane(b);
+ g.rkUpdatePlane(b);
+ assert.equal(b._updateID,1);
+ b.data[4]=5;
+ g.rkUpdatePlane(b);
+ assert.equal(b._updateID,2);
+ b.data=b.data.slice();
+ g.rkUpdatePlane(b);
+ assert.equal(b._updateID,3);
+ g.KDSubmeshEditor=true;
+ g.rkUpdatePlane(b);
+ g.rkUpdatePlane(b);
+ assert.equal(b._updateID,5);
+ g.KDSubmeshEditor=false;
+ b.update=()=>b._updateID++;
+ g.rkUpdatePlane(b);
+ g.rkUpdatePlane(b);
+ assert.equal(b._updateID,7);
+});
+test('warp check resets for each draw and honors custom pose callbacks',opt,()=>{
+ const f=part(patched,'DrawCharacter');
+ const guard=f.match(/const rkPoses=.*?;/)[0];
+ const expr=f.match(/let MaxWarp = .*?;/)[0];
+ const g={MC:{Poses:{Idle:true}},KDSubmeshEditor:false,MeshWarps:{Active:{}},entry:['Layer'],
+   ModelGetMaxMeshWarp:()=>'Active',KDSubmeshEditorApply:()=>{}};
+ g.rkWarpBase=g.ModelGetMaxMeshWarp;
+ g.rkEditBase=g.KDSubmeshEditorApply;
+ const draw=()=>vm.runInNewContext('(()=>{'+guard+expr+'return MaxWarp})()',g);
+ assert.equal(draw(),'');
+ g.MC.Poses.Active=true;
+ assert.equal(draw(),'Active');
+ delete g.MC.Poses.Active;
+ g.ModelGetMaxMeshWarp=()=>'Mod';
+ assert.equal(draw(),'Mod');
+});

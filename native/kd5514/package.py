@@ -9,6 +9,7 @@ root = base.parents[1]
 source = base / 'overlay' / 'app'
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
 for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js',
+             'game-source.cjs', 'frame-patches.cjs', 'save-queue.cjs', 'texture-pool.js', 'atlas-lifetime.js',
              'reports.js', 'scene.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
     files[key] = source / key
@@ -20,7 +21,7 @@ files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 # beside the existing notices and keep the original release archive intact.
 for name in ('path.rs', 'Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
     files['rusted-kinks/legal/source/' + name] = base / name
-out = base / 'dist' / 'Rusted-Kinks-v0.1.7.2-KD-5.5.14-Windows-x64.zip'
+out = base / 'dist' / 'Rusted-Kinks-v0.1.7.3-KD-5.5.14-Windows-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 wasm = out.parent / 'path.wasm'

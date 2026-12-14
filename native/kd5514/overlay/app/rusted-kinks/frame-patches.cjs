@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// Targeted edits for KD 5.5.14. Adapted from Kinky Dungeon by Ada18980.
+'use strict';
+const {createHash}=require('node:crypto');
+
+// Do not cache wardrobe definitions between rebuilds. Mods can add or
+// replace definitions and translations without changing the object identity.
+function wardrobe(s){
+ const loop='for (let model of Object.entries(ModelDefs)) {';
+ const parts=s.split(loop);
+ if(parts.length!==5)return s;
+ for(let i=1;i<parts.length;i++){
+  // Only one definition can have a key equal to the selected top level.
+  // Preserve the order and special-category rules in the other passes.
+  const keys=i===3?
+   '(typeof toplevel==="string" ? (Object.prototype.propertyIsEnumerable.call(ModelDefs,toplevel)?[toplevel]:[]) : Object.keys(ModelDefs))':
+   'Object.keys(ModelDefs)';
+  parts[i]='for (const modelKey of '+keys+') { const definition=ModelDefs[modelKey];'+
+    parts[i].replaceAll('model[0]','modelKey').replaceAll('model[1]','definition');
+ }
+ return parts.join('');
+}
+
+// Pixi invalidates the vertex buffer on every update(), even if no vertex
+// moved. Limit snapshots to four-vertex planes. The native renderer reads
+// vertices directly and has a no-op update, so leave that path alone.
+function updatePlane(buffer){
+ const data=buffer.data;
+ if(!rkFlatPlanes||KDSubmeshEditor||!(data instanceof Float32Array)||data.length!==8||
+    !(buffer instanceof PIXI.Buffer)||buffer.update!==rkBufferUpdate){
+  rkFlatPlanes?.delete(buffer);
+  buffer.update();
+  return;
+ }
+ const old=rkFlatPlanes.get(buffer);
+ if(old&&old.id===buffer._updateID&&old.data===data){
+  let i=0;
+  while(i<8&&old.values[i]===data[i])i++;
+  if(i===8)return;
+ }
+ buffer.update();
+ rkFlatPlanes.set(buffer,{id:buffer._updateID,data,values:data.slice()});
+}
+function character(s){
+ // Each character gets a fresh check. Active warps, the mesh editor and
+ // modded pose handlers keep the original per-layer calls and priorities.
+ const helpers='var rkWarpBase=ModelGetMaxMeshWarp,rkEditBase=KDSubmeshEditorApply,'+
+  'rkFlatPlanes=PIXI.VERSION==="7.2.1"&&PIXI.Buffer?new WeakMap():null,'+
+  'rkBufferUpdate=PIXI.Buffer?.prototype.update,rkUpdatePlane='+
+  updatePlane.toString().replace(/\s*\n\s*/g,' ')+';';
+ return s.replace('if (StruggleAnimation) {',
+   'if (StruggleAnimation) { const rkPoses=MC.Poses, rkIdle=!KDSubmeshEditor&&rkPoses&&ModelGetMaxMeshWarp===rkWarpBase&&KDSubmeshEditorApply===rkEditBase&&!Object.keys(rkPoses).some(p=>MeshWarps[p]);')
+  .replace('let MaxWarp = ModelGetMaxMeshWarp(', 'let MaxWarp = rkIdle&&MC.Poses===rkPoses ? "" : ModelGetMaxMeshWarp(')
+  .replace('buffer.update();','rkUpdatePlane(buffer);')+' '+helpers;
+}
+
+function tooltip(s){
+ // Accumulate bounds as each line is drawn. Preserve the custom name offset
+ // and both font metrics, without creating objects or spreading three arrays.
+ return s.replace('let ttLines = [];','let ttMin=Infinity, ttMax=-Infinity, ttWidth=0;')
+   .replace(/ttLines\.push\(\{ y: ([^,]+), w: ([^;]+) \}\);/g,
+    'ttMin=Math.min(ttMin,$1); ttMax=Math.max(ttMax,$1); ttWidth=Math.max(ttWidth,$2);')
+   .replace('Math.min(...ttLines.map((l) => l.y))','ttMin')
+   .replace('Math.max(...ttLines.map((l) => l.y))','ttMax')
+   .replace('Math.max(...ttLines.map((l) => l.w))','ttWidth');
+}
+
+function sprites(s){
+ // Walk the same Map in insertion order, including deletes during callbacks.
+ // Avoid allocating a pair for each sprite on every frame.
+ return s.replace(/for \(let sprite of (\w+)\.entries\(\)\) \{/, '$1.forEach((sprite,key)=>{')
+  .replaceAll('sprite[0]','key').replaceAll('sprite[1]','sprite')
+  .replace('    }\n    if (cull)','    });\n    if (cull)');
+}
+
+function models(s){
+ // Keep clear() per frame, including when refresh is false. Drawn flags
+ // must never survive until another frame. Both timeouts use the same count.
+ return s.replace('for (let ent of KDCurrentModels.entries()) {',
+  'const expire=Math.max(5000,KDModelContainerTimeout/MCNumber), trim=Math.max(1000,KDModelContainerContainerTimeout/MCNumber); KDCurrentModels.forEach((record,key)=>{')
+ .replace('Math.max(5000, KDModelContainerTimeout / MCNumber)','expire')
+ .replace('Math.max(1000, KDModelContainerContainerTimeout / MCNumber)','trim')
+ .replaceAll('ent[0]','key').replaceAll('ent[1]','record')
+ .replace('record.ContainersDrawn.clear();','if(record.ContainersDrawn.size)record.ContainersDrawn.clear();')
+ .replace(/    \}\n\}$/,'    });\n}');
+}
+
+const changes=[
+ ['DrawCharacter','16aaebd012293682',character],
+ ['KDDraw','ab634df03270d7c1',s=>s.replace(
+  'for (let [k, v] of Object.entries(options)) {',
+  'for (let k of Object.keys(options)) { const v=options[k];')],
+ ['KDDrawMap','50933e769ad7ff77',s=>s.replace(
+  'if (KinkyDungeonVisionGet(RX, RY) > 0\n                    && (KinkyDungeonTilesGet(loc) && rows[RY][RX] == "A" || KinkyDungeonTilesGet(loc) && rows[RY][RX] == "M")',
+  'if ((rows[RY][RX] == "A" || rows[RY][RX] == "M")\n                    && KinkyDungeonVisionGet(RX, RY) > 0 && KinkyDungeonTilesGet(loc)')],
+ ['KDCullModelContainers','c7139c8b409ca665',models],
+ ['KDCullSprites','2466341671bc8cc3',sprites],
+ ['KDCullSpritesList','921b39ff948b9c7a',sprites],
+ ['KinkyDungeonDrawEnemiesHP','008e95374811a0c3',tooltip],
+ // Empty objects are truthy. Retain the original timeout for failed loads.
+ ['KinkyDungeonDrawGame','5b88885d6511c0a6',s=>s.replace(
+  'Object.values(KDAssetsLoading).length > 0 || KDAtlasesLoading',
+  'Object.keys(KDAssetsLoading).length || Object.keys(KDAtlasesLoading).length')],
+ ['KDUpdateModelList','30afe7c432f63fae',wardrobe],
+];
+module.exports=function patch(source){
+ const edits=[];
+ for(const [name,expected,edit] of changes){
+  const start=source.indexOf('\nfunction '+name+'(')+1;
+  if(!start)continue;
+  const end=source.indexOf('\n}',start)+2;
+  if(end<=start)continue;
+  const text=source.slice(start,end).replace(/\r/g,'');
+  if(createHash('sha256').update(text).digest('hex').slice(0,16)!==expected)continue;
+  edits.push([start,end,edit(text)]);
+ }
+ let result='',from=0;
+ for(const [start,end,changed] of edits.sort((a,b)=>a[0]-b[0])){
+  result+=source.slice(from,start)+changed;
+  from=end;
+ }
+ return result+source.slice(from);
+};

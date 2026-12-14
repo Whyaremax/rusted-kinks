@@ -43,6 +43,8 @@ function install(){
  }
  const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
  const assets=streaming?require('./archives.cjs'):null;
+ const sourcePage=typeof require('electron').protocol.handle==='function'?
+  require('./game-source.cjs')(bundle,assets):html=>html;
  if(assets)assets.install(check);
  app.whenReady().then(()=>{
   const s=session.defaultSession;
@@ -51,7 +53,7 @@ function install(){
  ipcMain.on('rk-start',(e)=>{
   try{
    check(e);
-   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,info,page:assets&&running.renderer==='native'?assets.page(page(html,running)):page(html,running)};
+   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,info,page:sourcePage(page(html,running),running.renderer==='native')};
   }catch(err){e.returnValue=null;console.error(err)}
  });
  ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(value)});
