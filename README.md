@@ -2,6 +2,8 @@
 
 performance patch for kinky dungeon 5.5.14 on windows x64.
 
+if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
+
 [download 0.1.7.1](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.1/Rusted-Kinks-v0.1.7.1-KD-5.5.14-Windows-x64.zip) · [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.1)
 
 ## how to install
@@ -16,7 +18,8 @@ if you're updating from 0.1.7, same thing. 0.1.7.1 fixes the `Invalid KD11 comma
 
 - **Graphics** lets you switch renderers and change anti-aliasing.
 - **Performance** lets you pick a profile and toggle turn optimizations.
-- if you have **KD Hybrid** installed, its settings show up here too.
+
+if you still see **KD Hybrid** here, those are settings left over from the older version. you don't need to install anything else.
 
 restart kd after changing graphics or performance settings. the `Running` line shows what you're using right now.
 
