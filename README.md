@@ -1,63 +1,47 @@
-# Rusted Kinks 0.1.7
+# rusted kinks
 
-kinky dungeon 5.5.14, windows x64
+performance patch for kinky dungeon 5.5.14 on windows x64.
 
-[download the patch](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7)
+[download 0.1.7.1](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.1/Rusted-Kinks-v0.1.7.1-KD-5.5.14-Windows-x64.zip) · [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.1)
 
-pixi is still the default. native dx11 and lazy loading are in mod configuration > rusted kinks > graphics. restart kd after switching renderers.
+## how to install
 
-## older kd hybrid builds
+close kd. open the zip and drag the `resources` folder into the folder where `KinkyDungeon.exe` is. let windows replace the files and start kd like usual.
 
-Rusted Kinks is an early Rust/WASM and JavaScript performance layer for Kinky
-Dungeon. The game and its normal mod loader are still required.
+if you're updating from 0.1.7, same thing. 0.1.7.1 fixes the `Invalid KD11 command` crash when native dx11 tries to draw onto a texture it already loaded.
 
-The older manager targets **KD 5.5.6 / Pixi 7.2.1**. Download a manager or setup
-archive from [Releases](https://github.com/Whyaremax/rusted-kinks/releases).
+## where are the settings?
 
-## Install
+**Mod Configuration > Rusted Kinks**
 
-1. Close KD.
-2. Run the Windows manager or matching Linux AppImage and select your game folder.
-3. Install/update the bootstrap, then launch KD normally.
+- **Graphics** lets you switch renderers and change anti-aliasing.
+- **Performance** lets you pick a profile and toggle turn optimizations.
+- if you have **KD Hybrid** installed, its settings show up here too.
 
-The setup ZIP is an alternative for PowerShell users. Follow its QUICKSTART.
-Manual resources ZIPs are available for copying into the game folder. Use one
-installation method. The managers/setup scripts keep verified backups and can
-uninstall; manual copy packages require restoring a clean game to remove them.
+restart kd after changing graphics or performance settings. the `Running` line shows what you're using right now.
 
-## What changed for 5.5.6
+## so which renderer do i use?
 
-- Updated exact-build detection, patching and atlas coverage.
-- Kept startup fixes and optional mobile model textures. The active atlas total
-  is 56% smaller in decoded bytes with mobile textures, with lower texture detail.
-- Hoisted primitive path-cache key construction. Six matched graveyard-map pairs
-  measured 4.01% less generation time, with exact maps and seeded RNG results.
-- Kept the new official pathfinder and map generator. Older optimization results
-  are not attributed to the updated game.
-- Kept guarded nearby-enemy and jail-key shortcuts. Changed contracts fall back
-  to the official JavaScript.
-- Added migration from the earlier 5.5.6 source patch and byte-exact restoration.
+i left **PixiJS / DX11** on by default since some mods rely on pixi. if a mod looks weird or parts of the ui disappear on native, try pixi first.
 
-Use **Compatibility** when a mod needs the original behavior. It can bypass the
-new cache-key slice without forcing a source restart. Third-party combinations
-beyond the tested fixtures are not claimed compatible.
+**Native DX11** replaces pixi. it loads mod images as it needs them to save memory. there's no extra setting for that. you also get MSAA and an option to smooth out the character layers.
 
-## Build
+the 16x option tries 16x MSAA first. if your gpu doesn't support it, it tries 4x MSAA with a 2x2 grid.
 
-Node 22+, Rust 1.88, wasm-pack, and the wasm32-unknown-unknown target are required.
+if you can't get back into settings, press **F8**, pick **Reset graphics** and restart kd. that puts you back on PixiJS and Desktop.
 
-```sh
-npm ci
-npm run build
-npm run check
-npm run redistribute
-```
+## playing on a laptop?
 
-Native managers additionally need CMake and Qt 6.2+. See
-[native manager instructions](native/manager/README.md). Production builds use
-`BUILD_TESTING=OFF`; test builds are kept separate.
+try **Laptop** first. it caps the game at 60 fps and drops to 30 when idle. **Battery** caps it at 30 fps and drops to 15 when idle. both use a 2000 x 1000 canvas.
 
-See [5.5.6 validation](docs/KD_5_5_6_RELEASE.md) for measured boundaries,
-compatibility and rollback checks. Rusted Kinks code is MIT; adapted KD source
-and conventional patches are MPL-2.0. License and source notices ship with the
-packages. Original Kinky Dungeon belongs to Strait Laced Games LLC.
+## building it yourself
+
+the windows patch is in [native/kd5514](native/kd5514). run `Build.cmd` there, then `py package.py` to make the zip in `dist`. the build script expects visual studio 2022 community with the c++ tools and node 22.2.0 headers in the node-gyp cache.
+
+the [old manager](native/manager/README.md) and [5.5.6 test results](docs/KD_5_5_6_RELEASE.md) are for earlier builds.
+
+## license
+
+original rusted kinks code is MIT unless marked otherwise. the native module and modified kd code are MPL-2.0. the zip includes the notices and matching native source under `resources/app/rusted-kinks/legal`.
+
+Kinky Dungeon belongs to Strait Laced Games LLC.
