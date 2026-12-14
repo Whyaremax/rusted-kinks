@@ -85,7 +85,23 @@ function models(s){
  .replace(/    \}\n\}$/,'    });\n}');
 }
 
+// Compare the same own enumerable keys without an array per key per draw.
+// Only text checks both directions and ignores movement of unique labels.
+function primitive(s){
+ return s.replace('for (let p of Object.entries(kdprimitiveparams.get(id))) {',
+   'const prior=kdprimitiveparams.get(id); for (const key in prior) { if (!Object.hasOwn(prior,key)) continue;')
+  .replace('for (let p of Object.entries(Params)) {',
+   'for (const key in Params) { if (!Object.hasOwn(Params,key)) continue;')
+  .replace('Params[p[0]] != p[1]', 'Params[key] != prior[key]')
+  .replace('par[p[0]] != p[1]', 'par[key] != Params[key]')
+  .replaceAll("p[0] != 'X' && p[0] != 'Y'", "key != 'X' && key != 'Y'");
+}
+
 const changes=[
+ ['DrawTextVisKD','f226f22d96504261',primitive],
+ ['FillRectKD','9f4302067b837e3e',primitive],
+ ['DrawRectKD','363c851c2af6d288',primitive],
+ ['FillCircleBarKD','06ae600fce6814f6',primitive],
  ['DrawCharacter','16aaebd012293682',character],
  ['KDDraw','ab634df03270d7c1',s=>s.replace(
   'for (let [k, v] of Object.entries(options)) {',

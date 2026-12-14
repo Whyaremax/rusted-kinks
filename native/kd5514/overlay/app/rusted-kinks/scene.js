@@ -428,27 +428,17 @@ function endSceneCache(){
  }
  return result;
 }
-function reuseQuad(o,b,id,ax,ay,bx,by,cx,cy,u,v,U,V,tint,alpha,clip,rotate){
- const n=(pos-scene.start)/34,i=n*keySize,keys=scene.keys;
- if(scene.flags[n]&&stream[pos+1]===id&&stream[pos+2]===((o.blendMode||0)&3)&&
-    stream[pos+3]===(b.scaleMode?1:0)&&stream[pos+26]===(b.framebuffer?0:1)&&stream[pos+29]===rotate&&
-    keys[i]===ax&&keys[i+1]===ay&&keys[i+2]===bx&&keys[i+3]===by&&keys[i+4]===cx&&keys[i+5]===cy&&
-    keys[i+6]===tint&&keys[i+7]===alpha&&
-    stream[pos+14]===Math.fround(u)&&stream[pos+15]===Math.fround(v)&&
-    stream[pos+16]===Math.fround(U)&&stream[pos+17]===Math.fround(V)&&
-    stream[pos+22]===Math.fround(clip[0])&&stream[pos+23]===Math.fround(clip[1])&&
-    stream[pos+24]===Math.fround(clip[2])&&stream[pos+25]===Math.fround(clip[3])){
-  scene.flags[n]=2;scene.reusedWords+=34;counts.hits++;pos+=34;return true;
+function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,shape=null,light=0,fog=0,rotate=0,corners=null,atlasTexture=null){
+ // Keep fractional shape coordinates inside the encoder. Passing the numbers
+ // through two JS calls boxed each segment of every arc, even on cache hits.
+ if(shape){
+  x=shape.x;y=shape.y;w=shape.w;h=shape.h;tint=shape.tint;alpha*=shape.alpha;
  }
- keys[i]=ax;keys[i+1]=ay;keys[i+2]=bx;keys[i+3]=by;keys[i+4]=cx;keys[i+5]=cy;
- keys[i+6]=tint;keys[i+7]=alpha;
- scene.flags[n]=1;counts.misses++;return false;
-}
-function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotate=0,corners=null,atlasTexture=null){
  if(!b.valid||!w||!h||alpha<=0)return;
  let ax=m.a*x+m.c*y+m.tx,ay=m.b*x+m.d*y+m.ty;
  let bx=m.a*w,by=m.b*w,cx=m.c*h,cy=m.d*h;
- if(rot){
+ if(shape&&shape.rot){
+  const rot=shape.rot;
   const co=Math.cos(rot),si=Math.sin(rot);
   bx=(m.a*co+m.c*si)*w;by=(m.b*co+m.d*si)*w;cx=(m.c*co-m.a*si)*h;cy=(m.d*co-m.b*si)*h;
  }
@@ -468,7 +458,21 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,rot=0,light=0,fog=0,rotat
  else{b.used=clock;if(!b.framebuffer&&(!b.sent||b.dirty))uploads.add(b)}
  if(scene&&pos<scene.end){
   if(!corners&&!light&&!fog&&fx===baseFX&&typeof tint==='number'&&!(o instanceof SimplePlane)){
-   if(reuseQuad(o,b,part?part.id:b.id,ax,ay,bx,by,cx,cy,u,v,U,V,tint,alpha,clip,rotate))return;
+   const id=part?part.id:b.id;
+   const n=(pos-scene.start)/34,i=n*keySize,keys=scene.keys;
+   if(scene.flags[n]&&stream[pos+1]===id&&stream[pos+2]===((o.blendMode||0)&3)&&
+      stream[pos+3]===(b.scaleMode?1:0)&&stream[pos+26]===(b.framebuffer?0:1)&&stream[pos+29]===rotate&&
+      keys[i]===ax&&keys[i+1]===ay&&keys[i+2]===bx&&keys[i+3]===by&&keys[i+4]===cx&&keys[i+5]===cy&&
+      keys[i+6]===tint&&keys[i+7]===alpha&&
+      stream[pos+14]===Math.fround(u)&&stream[pos+15]===Math.fround(v)&&
+      stream[pos+16]===Math.fround(U)&&stream[pos+17]===Math.fround(V)&&
+      stream[pos+22]===Math.fround(clip[0])&&stream[pos+23]===Math.fround(clip[1])&&
+      stream[pos+24]===Math.fround(clip[2])&&stream[pos+25]===Math.fround(clip[3])){
+    scene.flags[n]=2;scene.reusedWords+=34;counts.hits++;pos+=34;return;
+   }
+   keys[i]=ax;keys[i+1]=ay;keys[i+2]=bx;keys[i+3]=by;keys[i+4]=cx;keys[i+5]=cy;
+   keys[i+6]=tint;keys[i+7]=alpha;
+   scene.flags[n]=1;counts.misses++;
   }else scene.flags[(pos-scene.start)/34]=0;
  }
  reserve(34);const t=stream;let i=pos;
@@ -655,14 +659,14 @@ function drawSprite(o,m,a,clip,fx,p){
   for(let j=0;j<rows-1;j++)for(let i=0;i<n-1;i++){
    const k=(j*n+i)*2;
    for(let q=0;q<4;q++){const l=k+2*((q&1)+(q>>1)*n);verts[2*q]=buf[l];verts[2*q+1]=buf[l+1]}
-   quad(b,o,m,0,0,1,1,i/(n-1)*su,j/(rows-1)*sv,(i+1)/(n-1)*su,(j+1)/(rows-1)*sv,o.tint,a,clip,fx,0,0,0,0,verts);
+   quad(b,o,m,0,0,1,1,i/(n-1)*su,j/(rows-1)*sv,(i+1)/(n-1)*su,(j+1)/(rows-1)*sv,o.tint,a,clip,fx,null,0,0,0,verts);
   }
  }else{
   const mark=pos;
   if(drawingTarget&&o.filters?.length)layerMasks(o,m,p,t);
   const after=pos;
   const pack=b.gameAtlas&&!b.scaleMode&&!t.rotate&&!o.filters?.length&&b.width===2048&&b.height===2048;
-  quad(b,o,m,x,y,z.width,z.height,f.x/b.width,f.y/b.height,f.right/b.width,f.bottom/b.height,o.tint,a,clip,fx,0,0,0,t.rotate,null,pack?t:null);
+  quad(b,o,m,x,y,z.width,z.height,f.x/b.width,f.y/b.height,f.right/b.width,f.bottom/b.height,o.tint,a,clip,fx,null,0,0,t.rotate,null,pack?t:null);
   if(pos===after)pos=mark;
   else if(!drawingTarget&&b.framebuffer&&o.constructor===SimplePlane&&currentPlane(o,t)&&
    o.n===2&&o.m===2&&!o.mask&&!o.filters?.length&&!o.children.length&&!o.blendMode&&
@@ -683,11 +687,13 @@ function traverse(o,p,a,clip,fx,board){
   clip=[Math.max(clip[0],x),Math.max(clip[1],y),Math.min(clip[2],x+b.width*t.a),Math.min(clip[3],y+b.height*t.d)];
  }
  if(board&&o===board.obj){
-  quad(board.b,o,identity,0,0,2000,1000,0,0,1,1,0xffffff,1,clip,board.fx,0,board.light,board.fog);return;
+  quad(board.b,o,identity,0,0,2000,1000,0,0,1,1,0xffffff,1,clip,board.fx,null,board.light,board.fog);return;
  }
  fx=effects(o===board?.skip?null:o.filters,fx);
  if(o instanceof Sprite)drawSprite(o,m,a,clip,fx,p);
- if(o.shapes)for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,r.x,r.y,r.w,r.h,0,0,1,1,r.tint,r.alpha*a,clip,fx,r.rot);
+ if(o.shapes){
+  for(const r of o.shapes)quad(Texture.WHITE.baseTexture,o,m,0,0,0,0,0,0,1,1,0,a,clip,fx,r);
+ }
  if(o.sortableChildren&&o.sortDirty)o.sortChildren();
  for(const child of o.children)traverse(child,m,a,clip,fx,board);
 }
