@@ -2,7 +2,7 @@
 // Add local context before KD displays or copies either kind of report.
 (()=>{
  'use strict';
- const g=globalThis, turns=g.KD5514Turns, running=g.rustedGraphics?.running;
+ const g=globalThis, turns=g.KD5514Turns, graphics=g.rustedGraphics, running=graphics?.running;
  const marker='Game tainted by Rusted Kink';
  const watched=new Map(), changes=new Map();
  const watch=(name,read)=>{
@@ -33,7 +33,8 @@
  function annotate(report){
   if(typeof report!=='string')return report;
   sample('unknown');
-  const lines=[marker,'Rusted Kinks 0.1.7.3 | '+(running?.renderer||'unknown')+' | '+(running?.profile||'unknown')+
+  const renderer=running?.renderer==='native'&&graphics.nativeBackend==='vulkan'?'native Vulkan':running?.renderer;
+  const lines=[marker,'Rusted Kinks 0.1.7.3 | '+(renderer||'unknown')+' | '+(running?.profile||'unknown')+
    ' | WASM queue '+(turns?.wasm?'on':'off')];
   for(const [label,names] of changes)
    lines.push('Rusted Kink tainted by '+label+' (changed hooks: '+[...names].join(', ')+')');

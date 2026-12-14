@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""Build the manual Windows overlay after Build.cmd. No game installation is read."""
-import hashlib, base64, subprocess
+"""Package the prebuilt Windows or Linux overlay. No game installation is read."""
+import argparse, hashlib, base64, subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--linux', action='store_true',
+                    help='package vulkan/build/kdvk.node instead of the Windows DX11 build')
+linux = parser.parse_args().linux
 base = Path(__file__).resolve().parent
 root = base.parents[1]
 source = base / 'overlay' / 'app'
@@ -13,17 +17,46 @@ for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.j
              'reports.js', 'scene.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
     files[key] = source / key
-files['rusted-kinks/kd11-aa.node'] = base / 'kd11.node'
+native = 'rusted-kinks/' + ('kdvk.node' if linux else 'kd11-aa.node')
+files[native] = base / ('vulkan/build/kdvk.node' if linux else 'kd11.node')
 files['rusted-kinks/legal/LICENSE'] = root / 'LICENSE'
 files['rusted-kinks/legal/MPL-2.0.txt'] = root / 'LICENSES/MPL-2.0.txt'
 files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 # This build changes the native graphics protocol. Ship the matching source
 # beside the existing notices and keep the original release archive intact.
-for name in ('path.rs', 'Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
-    files['rusted-kinks/legal/source/' + name] = base / name
-out = base / 'dist' / 'Rusted-Kinks-v0.1.7.3-KD-5.5.14-Windows-x64.zip'
+sources = 'rusted-kinks/legal/source/'
+files[sources + 'path.rs'] = base / 'path.rs'
+if linux:
+    vk = base / 'vulkan'
+    files[sources + 'vulkan/Makefile'] = vk / 'Makefile'
+    for file in vk.iterdir():
+        if file.is_file() and file.suffix in {'.hpp', '.cpp', '.vert', '.frag', '.cjs', '.py'}:
+            files[sources + 'vulkan/' + file.name] = file
+else:
+    for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
+        files[sources + name] = base / name
+platform = 'Linux' if linux else 'Windows'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.3-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
+binary = payload['resources/app/' + native]
+if linux:
+    # ELF64, little-endian, ET_DYN, EM_X86_64.
+    if len(binary) < 64 or binary[:7] != b'\x7fELF\x02\x01\x01' or binary[16:20] != b'\x03\x00\x3e\x00':
+        raise ValueError('Expected a Linux x64 ELF shared object')
+    notice = 'resources/app/rusted-kinks/legal/NOTICE.txt'
+    text = payload[notice].decode('utf-8').replace('\r\n', '\n')
+    windows = ('The matching source for kd11-aa.node and its build command are in the source\n'
+               'directory beside this notice.\n'
+               'Build.cmd produces kd11.node, which the packager names kd11-aa.node.')
+    if text.count(windows) != 1:
+        raise ValueError('Update the Linux build instructions for the current NOTICE.txt')
+    payload[notice] = text.replace(windows, 'The matching source and Makefile for kdvk.node are in source/vulkan/ '
+                                   'beside this notice.').encode('utf-8')
+else:
+    pe = int.from_bytes(binary[60:64], 'little')
+    if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
+        raise ValueError('Expected a Windows x64 native module')
 wasm = out.parent / 'path.wasm'
 subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib',
                 '-C', 'opt-level=3', '-C', 'strip=symbols', '-C', 'link-arg=-zstack-size=65536',
@@ -31,10 +64,6 @@ subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', '
 turns = 'resources/app/rusted-kinks/kd5514-turns.js'
 assert payload[turns].count(b'__RK_PATH_WASM__') == 1
 payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', base64.b64encode(wasm.read_bytes()))
-binary = payload['resources/app/rusted-kinks/kd11-aa.node']
-pe = int.from_bytes(binary[60:64], 'little')
-if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
-    raise ValueError('Expected a Windows x64 native module')
 with ZipFile(out, 'w', compression=ZIP_DEFLATED) as archive:
     for name, data in sorted(payload.items()):
         archive.writestr(name, data)

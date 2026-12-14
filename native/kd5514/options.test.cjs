@@ -91,3 +91,19 @@ test('native notes update after a click, report the real AA mode and avoid click
  assert.match(m.notes.join(' '),/Saved/);
  await m.click('renderer');assert.equal(m.saved.renderer,'on12');
 });
+test('Linux graphics offers only PixiJS and Native Vulkan, including when startup fell back',async()=>{
+ const native={...defaults,renderer:'native',samples:1,portraits:false};
+ const m=menu(native,{nativeBackend:'vulkan',info:{adapter:'test GPU'}});
+ assert.match(m.row('renderer').name,/Native Vulkan/);
+ assert(!m.row('samples')&&!m.row('portraits'));
+ assert.match(m.notes.join(' '),/X11 or XWayland/);
+ assert.doesNotMatch(m.notes.join(' '),/DX11|AA/);
+ await m.click('renderer');
+ assert.equal(m.saved.renderer,'pixi');
+ assert.doesNotMatch(m.row('renderer').name,/DX11/);
+ await m.click('renderer');assert.equal(m.saved.renderer,'native');
+ m.KDModConfigs.KDHybrid=[{refvar:'adaptiveFramePacing'}];
+ m.draw();m.select('KDHybrid');assert.match(m.notes.join(' '),/Native Vulkan/);
+ const fallback=menu({...native,renderer:'pixi'},{nativeBackend:'vulkan',requested:native});
+ assert.match(fallback.notes.join(' '),/Vulkan unavailable. Using PixiJS/);
+});

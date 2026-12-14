@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 'use strict';
-const {app,ipcMain,dialog,session,net}=require('electron');
-const {readFileSync,existsSync}=require('node:fs');
+const {app,ipcMain,dialog,session}=require('electron');
+const {readFileSync}=require('node:fs');
 const {createHash}=require('node:crypto');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
@@ -14,11 +14,15 @@ const supported=new Set([
  '9278bc3df9bce14dd8a7d23d1f57875a55f2455377409b88df84bdf6660291cc'
 ]);
 function install(){
- if(process.platform!=='win32'||process.arch!=='x64')return;
+ const linux=process.platform==='linux';
+ if((!linux&&process.platform!=='win32')||process.arch!=='x64')return;
  const bundle=sha('out/main.js');
  if(!supported.has(bundle))return;
  const prefs=preferences(app.getPath('userData'));
- const requested=prefs.read(),running={...requested};
+ const nativeBackend=linux?'vulkan':'dx11';
+ const available=value=>linux?{...value,renderer:value.renderer==='on12'?'pixi':value.renderer,
+  samples:1,portraits:false}:value;
+ const requested=available(prefs.read()),running={...requested};
  const html=readFileSync(path.join(root,'index.html'),'utf8');
  page(html,running);
  const url=pathToFileURL(path.join(root,'rk5514.html')).href;
@@ -37,9 +41,22 @@ function install(){
   dialog.showErrorBox('Rusted Kinks',String(err.message||err)+'\nReopen KD to try the default graphics mode.');
   app.exit(1);
  }
- for(const [name,value] of [['use-gl','angle'],['use-angle',running.renderer==='on12'?'d3d11on12':'d3d11']]){
-  app.commandLine.removeSwitch(name);
-  app.commandLine.appendSwitch(name,value);
+ if(linux){
+  // Vulkan presents into an X11 child. Leave Pixi's normal Wayland path alone.
+  if(running.renderer==='native'){
+   if(process.env.DISPLAY){
+    app.commandLine.removeSwitch('ozone-platform');
+    app.commandLine.appendSwitch('ozone-platform','x11');
+   }else{
+    running.renderer='pixi';
+    console.warn('Rusted Kinks needs X11 or XWayland for Vulkan. Using PixiJS.');
+   }
+  }
+ }else{
+  for(const [name,value] of [['use-gl','angle'],['use-angle',running.renderer==='on12'?'d3d11on12':'d3d11']]){
+   app.commandLine.removeSwitch(name);
+   app.commandLine.appendSwitch(name,value);
+  }
  }
  const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
  const assets=streaming?require('./archives.cjs'):null;
@@ -47,16 +64,18 @@ function install(){
   require('./game-source.cjs')(bundle,assets):html=>html;
  if(assets)assets.install(check);
  app.whenReady().then(()=>{
-  const s=session.defaultSession;
-  s.setPreloads([...s.getPreloads(),path.join(__dirname,'bridge.cjs')]);
+  const s=session.defaultSession,filePath=path.join(__dirname,'bridge.cjs');
+  if(typeof s.registerPreloadScript==='function')s.registerPreloadScript({type:'frame',filePath});
+  else s.setPreloads([...s.getPreloads(),filePath]);
  });
  ipcMain.on('rk-start',(e)=>{
   try{
    check(e);
-   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,info,page:sourcePage(page(html,running),running.renderer==='native')};
+   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,nativeBackend,info,
+    page:sourcePage(page(html,running),running.renderer==='native')};
   }catch(err){e.returnValue=null;console.error(err)}
  });
- ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(value)});
+ ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(available(validate(value)))});
  ipcMain.handle('kd11-packet',async(e,data)=>{
   check(e);
   if(!dx||!(data instanceof Uint8Array)||!data.length||data.length>128*1024*1024)throw Error('Invalid graphics packet');
@@ -79,19 +98,26 @@ function install(){
    active=true;
    if(running.renderer==='native'){
     try{
-     dx=require('./kd11-aa.node');
      const scale=running.profile==='desktop'?2:1;
      const args=Buffer.alloc(24);
-     win.getNativeWindowHandle().copy(args,0,0,8);
+     const handle=win.getNativeWindowHandle();
+     if(linux){
+      // Electron supplies a 32-bit XID. Zero selects offscreen tests only.
+      const xid=handle.readUInt32LE(0);
+      if(!xid)throw Error('Missing X11 parent window');
+      args.writeUInt32LE(xid,0);
+     }else handle.copy(args,0,0,8);
      args.writeUInt32LE(2000*scale,8);args.writeUInt32LE(1000*scale,12);
      args.writeUInt32LE(running.samples,16);args.writeUInt32LE(Number(running.portraits),20);
+     dx=linux?require('./kdvk.node'):require('./kd11-aa.node');
      try{info=dx(0,args)}catch(err){
-      if(running.samples!==16)throw err;
-      if(running.samples===16)args.writeUInt32LE(4,16);
+      if(linux||running.samples!==16)throw err;
+      args.writeUInt32LE(4,16);
       info=dx(0,args);
      }
     }catch(err){
-     closeNative();running.renderer='pixi';
+     try{closeNative()}catch(cleanup){console.warn('Native graphics cleanup failed',cleanup)}
+     running.renderer='pixi';
      console.warn('Rusted Kinks is using Pixi for this session.',err);
     }
    }

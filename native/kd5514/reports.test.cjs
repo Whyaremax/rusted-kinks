@@ -1,6 +1,12 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/reports.js'),'utf8');
+test('native Vulkan reports identify the active backend',()=>{
+ const g={rustedGraphics:{nativeBackend:'vulkan',running:{renderer:'native',profile:'laptop'}},
+  KinkyDungeonGenerateErrorReport:()=> 'Crash\nstack'};
+ vm.runInNewContext(source,g);
+ assert.match(g.KinkyDungeonGenerateErrorReport(),/native Vulkan \| laptop/);
+});
 test('reports keep the original error and save, and attribute only observed hook replacements',async()=>{
  const g={KD5514Turns:{installed:['hook'],wasm:true},hook(){},
   KinkyDungeonGenerateErrorReport:()=> 'Crash\nstack',
