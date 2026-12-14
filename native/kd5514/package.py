@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: MIT
 """Package the prebuilt Windows or Linux overlay. No game installation is read."""
-import argparse, hashlib, base64, subprocess
+import argparse, hashlib, base64, json, subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--linux', action='store_true',
                     help='package vulkan/build/kdvk.node instead of the Windows DX11 build')
-linux = parser.parse_args().linux
+parser.add_argument('--compact', action='store_true',
+                    help='compact overlay scripts with esbuild and include readable source')
+args = parser.parse_args()
+linux = args.linux
 base = Path(__file__).resolve().parent
 root = base.parents[1]
 source = base / 'overlay' / 'app'
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
 for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js',
              'game-source.cjs', 'frame-patches.cjs', 'save-queue.cjs', 'texture-pool.js', 'atlas-lifetime.js',
-             'reports.js', 'scene.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
+             'reports.js', 'scene.js', 'upload-worker.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
     files[key] = source / key
 native = 'rusted-kinks/' + ('kdvk.node' if linux else 'kd11-aa.node')
@@ -25,7 +28,8 @@ files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 # This build changes the native graphics protocol. Ship the matching source
 # beside the existing notices and keep the original release archive intact.
 sources = 'rusted-kinks/legal/source/'
-files[sources + 'path.rs'] = base / 'path.rs'
+for name in ('path.rs', 'bc7.h', 'texture-storage.h', 'texture-storage.test.cjs'):
+    files[sources + name] = base / name
 if linux:
     vk = base / 'vulkan'
     files[sources + 'vulkan/Makefile'] = vk / 'Makefile'
@@ -33,10 +37,10 @@ if linux:
         if file.is_file() and file.suffix in {'.hpp', '.cpp', '.vert', '.frag', '.cjs', '.py'}:
             files[sources + 'vulkan/' + file.name] = file
 else:
-    for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
+    for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1'):
         files[sources + name] = base / name
 platform = 'Linux' if linux else 'Windows'
-out = base / 'dist' / f'Rusted-Kinks-v0.1.7.3-KD-5.5.14-{platform}-x64.zip'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.4-dev-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 binary = payload['resources/app/' + native]
@@ -64,7 +68,19 @@ subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', '
 turns = 'resources/app/rusted-kinks/kd5514-turns.js'
 assert payload[turns].count(b'__RK_PATH_WASM__') == 1
 payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', base64.b64encode(wasm.read_bytes()))
-with ZipFile(out, 'w', compression=ZIP_DEFLATED) as archive:
+if args.compact:
+    scripts = {name: data.decode('utf-8') for name, data in payload.items() if name.endswith('.js')}
+    result = subprocess.run(['node', str(base / 'compact.cjs')], check=True, capture_output=True,
+                            input=json.dumps(scripts).encode())
+    compact = json.loads(result.stdout)
+    if compact.keys() != scripts.keys():
+        raise ValueError('Incomplete script output')
+    for name, text in compact.items():
+        payload['resources/app/' + sources + 'scripts/' + Path(name).name] = payload[name]
+        payload[name] = text.encode('utf-8')
+    print('Overlay JS bytes', sum(len(s.encode()) for s in scripts.values()), '->',
+          sum(len(payload[k]) for k in scripts))
+with ZipFile(out, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
     for name, data in sorted(payload.items()):
         archive.writestr(name, data)
 with ZipFile(out) as archive:

@@ -103,17 +103,37 @@ const changes=[
   'Object.keys(KDAssetsLoading).length || Object.keys(KDAtlasesLoading).length')],
  ['KDUpdateModelList','30afe7c432f63fae',wardrobe],
 ];
-module.exports=function patch(source){
- const edits=[];
+function plan(source,nested=[]){
+ const edits=nested.slice();
  for(const [name,expected,edit] of changes){
   const start=source.indexOf('\nfunction '+name+'(')+1;
   if(!start)continue;
   const end=source.indexOf('\n}',start)+2;
   if(end<=start)continue;
-  const text=source.slice(start,end).replace(/\r/g,'');
+  let text=source.slice(start,end).toString('utf8').replace(/\r/g,'');
   if(createHash('sha256').update(text).digest('hex').slice(0,16)!==expected)continue;
+  // KinkyDungeonDrawGame contains two autosaves. Verify the original
+  // function first, then fold nested edits into its replacement. Keep
+  // offsets in bytes until decoding each slice, including non-ASCII KD text.
+  const inside=nested.filter(([at])=>at>=start&&at<end);
+  if(inside.length){
+   let from=start;
+   text='';
+   for(const change of inside.sort((a,b)=>a[0]-b[0])){
+    const [at,to,replacement]=change;
+    if(at<from||to>end)throw Error('Overlapping KD edits in '+name);
+    text+=source.slice(from,at).toString('utf8')+replacement;
+    from=to;
+    edits.splice(edits.indexOf(change),1);
+   }
+   text=(text+source.slice(from,end).toString('utf8')).replace(/\r/g,'');
+  }
   edits.push([start,end,edit(text)]);
  }
+ return edits;
+}
+module.exports=function patch(source){
+ const edits=plan(source);
  let result='',from=0;
  for(const [start,end,changed] of edits.sort((a,b)=>a[0]-b[0])){
   result+=source.slice(from,start)+changed;
@@ -121,3 +141,4 @@ module.exports=function patch(source){
  }
  return result+source.slice(from);
 };
+module.exports.plan=plan;

@@ -5,7 +5,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const dx = require(path.resolve(process.argv[2] || './kdvk.node'));
-const init = Buffer.alloc(16); // zero parent selects offscreen rendering
+const grid = Number(process.env.RK_TEST_GRID || 1);
+const init = Buffer.alloc(32); // zero parent selects offscreen rendering
+init.writeUInt32LE(Number(process.env.RK_TEST_MSAA || 1), 16);
+init.writeUInt32LE(grid, 28);
 const parent = Number(process.env.RK_TEST_XID || 0);
 init.writeUInt32LE(parent, 0);
 init.writeUInt32LE(64, 8);
@@ -111,8 +114,9 @@ try {
 
     const beforeBatch = dx(5);
     send(screen(1), whole(2), whole(2), whole(2), [6]);
-    assert.equal(dx(5).quads - beforeBatch.quads, 3);
-    assert.equal(dx(5).draws - beforeBatch.draws, 1);
+    const resolve = grid > 1 ? 1 : 0;
+    assert.equal(dx(5).quads - beforeBatch.quads, 3 + resolve);
+    assert.equal(dx(5).draws - beforeBatch.draws, 1 + resolve);
     dx(7);
     send(screen(0), [6]);
     assert.equal(dx(5).frames - beforeBatch.frames, 2, 'refresh retained surface');

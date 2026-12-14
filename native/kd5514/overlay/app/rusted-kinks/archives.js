@@ -19,10 +19,19 @@ const RKArchives=(()=>{
   return inflight.get(url);
  });
  async function prepare(){
-  // Keep only one raw IPC response live. Preserve the original archive order.
+  // Chromium assembles a real Blob incrementally. Keep only one chunk
+  // crossing the isolated preload at a time. KD still receives normal Files.
   const list=await api.catalog(),result=[];
   for(let i=0;i<list.files.length;i++){
-   result.push({base:list.files[i],file:new Blob([await api.archive(i)])});
+   const size=list.sizes[i],step=list.chunk;
+   if(!Number.isSafeInteger(size)||size<0||!Number.isSafeInteger(step)||step<1)throw Error('Bad archive metadata');
+   const pieces=[];
+   for(let offset=0;offset<size;offset+=step){
+    const bytes=await api.archive(i,offset);
+    if(bytes.byteLength!==Math.min(step,size-offset))throw Error('Incomplete archive');
+    pieces.push(new Blob([bytes]));
+   }
+   result.push({base:list.files[i],file:pieces.length===1?pieces[0]:new Blob(pieces)});
   }
   prefix=list.prefix;
   return result;

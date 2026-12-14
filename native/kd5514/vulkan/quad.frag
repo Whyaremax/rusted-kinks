@@ -1,5 +1,10 @@
 #version 450
 // SPDX-License-Identifier: MPL-2.0
+// Per-pipeline constants let the driver drop masks, lighting and adjustments
+// from ordinary sprite draws, and specialize SSAA for the selected grid.
+layout(constant_id = 0) const int shaderMode = 0;
+layout(constant_id = 1) const int gridSide = 1;
+
 layout(location = 0) in vec2 pos;
 layout(location = 1) in vec2 uv;
 layout(location = 2) flat in vec4 tint;
@@ -32,20 +37,36 @@ void applyMask(Mask m, sampler2D image, inout vec2 st, inout float visibility) {
 }
 
 void main() {
-    if (any(lessThan(pos, clipBox.xy)) || any(greaterThan(pos, clipBox.zw))) discard;
+    if (shaderMode == 2) {
+        int n = gridSide;
+        ivec2 origin = ivec2(gl_FragCoord.xy) * n;
+        vec4 sum = vec4(0.0);
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x)
+                sum += texelFetch(source, origin + ivec2(x, y), 0);
+        color = sum / float(n*n);
+        return;
+    }
     vec2 st = uv;
     float visibility = 1.0;
-    // Constant sampler indices work without descriptor indexing features.
-    applyMask(maps[0], maskTex[0], st, visibility);
-    applyMask(maps[1], maskTex[1], st, visibility);
-    applyMask(maps[2], maskTex[2], st, visibility);
-    applyMask(maps[3], maskTex[3], st, visibility);
+    if (shaderMode == 0) {
+        if (any(lessThan(pos, clipBox.xy)) || any(greaterThan(pos, clipBox.zw))) discard;
+        // Constant sampler indices work without descriptor indexing features.
+        applyMask(maps[0], maskTex[0], st, visibility);
+        applyMask(maps[1], maskTex[1], st, visibility);
+        applyMask(maps[2], maskTex[2], st, visibility);
+        applyMask(maps[3], maskTex[3], st, visibility);
+    }
 
     // Select the texel on the original sheet before moving to the packed page.
     if (effect.w >= 4096.0)
         st = (clamp(floor(st * 2048.0), 0.0, 2047.0) + 0.5 + atlasOffset) / 1024.0;
     vec4 c = textureLod(source, st, 0.0);
     if (effect.x > 0.5) c.rgb *= c.a;
+    if (shaderMode == 1) {
+        color = c * tint;
+        return;
+    }
     if (effect.y > 0.0) {
         vec4 light = textureLod(lights, uv, 0.0);
         if (light.a > 0.0) c.rgb *= light.rgb;

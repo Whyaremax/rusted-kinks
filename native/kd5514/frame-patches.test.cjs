@@ -3,6 +3,9 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const patch=require('./overlay/app/rusted-kinks/frame-patches.cjs');
+const {patchBundle}=require('./overlay/app/rusted-kinks/game-source.cjs');
+const save=require('./overlay/app/rusted-kinks/save-queue.cjs');
+const loader=require('./overlay/app/rusted-kinks/loader.cjs');
 const file=process.env.KD_GAME_JS||path.resolve(__dirname,'../../../../resources/app/out/main.js');
 const opt=fs.existsSync(file)?{}:{skip:'Set KD_GAME_JS to the KD 5.5.14 bundle'};
 const source=opt.skip?'':fs.readFileSync(file,'utf8'),patched=patch(source);
@@ -11,6 +14,13 @@ function part(s,name){
  assert.ok(start);
  return s.slice(start,s.indexOf('\n}',start)+2);
 }
+test('UTF-8 bundle matches sequential patches including autosaves inside DrawGame',opt,()=>{
+ const bytes=Buffer.from(source),saved=save(patched);
+ assert.ok(patchBundle(bytes,false).equals(Buffer.from(saved)));
+ if(source.includes('let modFiles = await API.getMods();'))
+  assert.ok(patchBundle(bytes,true).equals(Buffer.from(loader(saved))));
+ assert.ok(bytes.equals(Buffer.from(source)));
+});
 test('5.5.14 frame changes are line stable and skip changed implementations',opt,()=>{
  new vm.Script(patched);
  assert.equal(patched.split('\n').length,source.split('\n').length);

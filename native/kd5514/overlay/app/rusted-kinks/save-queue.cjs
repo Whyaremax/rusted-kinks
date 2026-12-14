@@ -69,7 +69,7 @@ function KinkyDungeonSaveGame(ToString = false) {
 }`;
 const consumer='let sd = JSON.stringify(KDSaveQueue.splice(0, 1)[0]);';
 const call='KinkyDungeonSaveGame();';
-module.exports=function patch(source){
+function plan(source){
  // Find the exact sites before assembling a single replacement. Repeated
  // regex substitutions would copy the entire game bundle at startup.
  let block=producer,at=source.indexOf(block);
@@ -79,18 +79,22 @@ module.exports=function patch(source){
  }
  const drain=source.indexOf(consumer);
  if(at<0||drain<0||source.includes('RK5514SaveQueue')||
-    source.includes(block,at+1)||source.includes(consumer,drain+1))return source;
+    source.includes(block,at+1)||source.includes(consumer,drain+1))return [];
  const edits=[];
  for(let i=source.indexOf(call);i>=0;i=source.indexOf(call,i+call.length)){
   const end=i+call.length;
   if(!/^[ \t]+$/.test(source.slice(source.lastIndexOf('\n',i)+1,i))||
-     !(source[end]==='\n'||source.startsWith('\r\n',end)))return source;
+     !/^\r?\n/.test(source.slice(end,end+2)))return [];
   edits.push([i,end,'RK5514SaveQueue.enqueue();']);
  }
- if(edits.length!==10)return source;
+ if(edits.length!==10)return [];
  const init=makeSaveQueue.toString().replace(/\s*\r?\n\s*/g,' ');
  edits.push([at+block.length,at+block.length,' const RK5514SaveQueue=('+init+')();'],
   [drain,drain+consumer.length,'let sd = RK5514SaveQueue.drain();']);
+ return edits;
+}
+module.exports=function patch(source){
+ const edits=plan(source);
  let result='',start=0;
  for(const [offset,end,text] of edits.sort((a,b)=>a[0]-b[0])){
   result+=source.slice(start,offset)+text;
@@ -98,3 +102,4 @@ module.exports=function patch(source){
  }
  return result+source.slice(start);
 };
+module.exports.plan=plan;

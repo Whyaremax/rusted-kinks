@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Only called for the two checked KD 5.5.14 bundles. Keep installed JS unchanged.
 'use strict';
-module.exports=function patch(source){
+function plan(source){
+ const edits=[];
  function change(before,after){
-  if(source.split(before).length!==2)throw Error('Unexpected KD loader: '+before);
-  source=source.replace(before,()=>after);
+  const at=source.indexOf(before);
+  if(at<0||source.includes(before,at+before.length))throw Error('Unexpected KD loader: '+before);
+  edits.push([at,at+before.length,after]);
  }
  change('let modFiles = await API.getMods();','let modFiles = await RKArchives.files(API);');
  change('return (new zip.ZipReader(new zip.BlobReader(file))).getEntries(options);',`const open = () => (new zip.ZipReader(new zip.BlobReader(file))).getEntries(options);
@@ -22,5 +24,11 @@ module.exports=function patch(source){
                 }
                 return;
             }`);
+ return edits;
+}
+module.exports=function patch(source){
+ for(const [at,end,text] of plan(source).sort((a,b)=>b[0]-a[0]))
+  source=source.slice(0,at)+text+source.slice(end);
  return source;
 };
+module.exports.plan=plan;

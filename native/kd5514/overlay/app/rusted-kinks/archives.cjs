@@ -14,21 +14,45 @@ exports.install=check=>{
   if(!fs.existsSync(file)||!fs.lstatSync(file).isFile())return [];
   return [{base,file:await fs.promises.readFile(file)}];
  });
- ipcMain.handle('rk-archive',async(e,index)=>{
+ // Keep IPC allocations bounded even when a single mod is tens of MiB.
+ // Only indices from the current catalog can be read. Never join a path
+ // supplied by the renderer or return bytes from a different file revision.
+ const chunk=4*1024*1024;
+ ipcMain.handle('rk-archive',async(e,index,offset)=>{
   check(e);
-  const file=Number.isSafeInteger(index)&&archives?.[index];
-  if(!file||!fs.lstatSync(file).isFile())throw Error('Archive unavailable');
-  return fs.promises.readFile(file);
+  const entry=Number.isSafeInteger(index)&&archives?.[index];
+  if(!entry||!Number.isSafeInteger(offset)||offset<0||offset>=entry.size||offset%chunk)
+   throw Error('Archive unavailable');
+  const same=stat=>stat.isFile()&&stat.size===entry.size&&stat.mtimeMs===entry.mtimeMs&&
+   stat.dev===entry.dev&&stat.ino===entry.ino;
+  if(!same(await fs.promises.lstat(entry.file)))throw Error('Archive changed');
+  const handle=await fs.promises.open(entry.file,'r');
+  try{
+   if(!same(await handle.stat()))throw Error('Archive changed');
+   const data=Buffer.alloc(Math.min(chunk,entry.size-offset));
+   for(let pos=0;pos<data.length;){
+    const {bytesRead}=await handle.read(data,pos,data.length-pos,offset+pos);
+    if(!bytesRead)throw Error('Truncated archive');
+    pos+=bytesRead;
+   }
+   if(archives[index]!==entry||!same(await handle.stat()))throw Error('Archive changed');
+   return data;
+  }finally{await handle.close()}
  });
  ipcMain.handle('rk-catalog',e=>{
   check(e);
   const dir=path.join(app.getAppPath(),'../../Mods');
   const files=fs.readdirSync(dir,{withFileTypes:true}).filter(f=>f.name.endsWith('.zip'));
   if(files.some(f=>!f.isFile()))throw Error('Use standard loader for linked files');
-  archives=files.map(f=>path.join(dir,f.name));
+  archives=files.map(f=>{
+   const file=path.join(dir,f.name),stat=fs.lstatSync(file);
+   if(!stat.isFile())throw Error('Use standard loader for linked files');
+   const {size,mtimeMs,dev,ino}=stat;
+   return {file,size,mtimeMs,dev,ino};
+  });
   prefix??=root+randomUUID()+'/';
   owner=e.sender;
-  return {prefix,files:files.map(f=>f.name)};
+  return {prefix,files:files.map(f=>f.name),sizes:archives.map(a=>a.size),chunk};
  });
  ipcMain.on('rk-image-result',(e,id,data)=>{
   check(e);

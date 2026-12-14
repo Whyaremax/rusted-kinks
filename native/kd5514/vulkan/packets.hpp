@@ -39,7 +39,7 @@ template <class R> void decode(R &r, const float *data, std::size_t count) {
     const uint32_t op = integer();
     const bool draw = op == 4 || op == 11 || op == 12;
     check(!maskCount || op == 7 || draw, "expected masked draw");
-    if (op == 1 || op == 10) {
+    if (op == 1 || op == 10 || op == 13) {
       const uint32_t id = integer();
       check(id && id != current, "invalid upload destination");
       uint32_t x = 0, y = 0;
@@ -52,8 +52,8 @@ template <class R> void decode(R &r, const float *data, std::size_t count) {
       if (op == 10)
         check(x + w <= 1024 && y + h <= 1024, "invalid page region");
       const void *pixels = take(std::size_t(w) * h);
-      if (op == 1)
-        r.upload(id, w, h, pixels);
+      if (op != 10)
+        r.upload(id, w, h, pixels, op == 13); // Mutable canvas. Exact packing only.
       else
         r.page(id, x, y, w, h, pixels);
     } else if (op == 2) {

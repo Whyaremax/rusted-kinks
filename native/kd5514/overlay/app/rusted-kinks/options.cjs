@@ -2,13 +2,15 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path');
 const choices={
- renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16],
- portraits:[true,false],turns:[true,false]
+ renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16,32,64,...Array.from({length:31},(_,i)=>'ss'+(i+2))],
+ portraits:[true,false],turns:[true,false],bc7:[false,true],leanUI:[true,false]
 };
-const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true};
+const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true,bc7:false,leanUI:true};
 function validate(input){
  const out={};
  for(const [key,values] of Object.entries(choices)){
+  if(key==='leanUI'&&input?.leanUI===undefined){out.leanUI=defaults.leanUI;continue}
+  if(key==='bc7'&&input?.bc7===undefined){out.bc7=false;continue}
   if(!values.includes(input?.[key]))throw Error('Invalid graphics option '+key);
   out[key]=input[key];
  }

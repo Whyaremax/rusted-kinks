@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+// Optional native test. Pass a test HWND owned by the developer's process
+// and a matching native module via RK_TEST_HWND and RK_TEXTURE_DLL.
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const path=require('node:path');
+const {RK_TEXTURE_DLL,RK_TEST_HWND}=process.env;
+const disabled=!(RK_TEXTURE_DLL&&RK_TEST_HWND)&&'requires RK_TEXTURE_DLL and an isolated RK_TEST_HWND';
+const words=(...v)=>Buffer.from(new Float32Array(v).buffer);
+const white=[1,1,1,1];
+const sprite=(id,sampler=0)=>words(12,id,8+sampler*4,0,0,64,64,...white);
+const screen=()=>words(3,0,64,64,0,0,1);
+const upload=(id,data,opcode=1)=>[words(opcode,id,128,128),data];
+const target=(id,clear=0)=>words(3,id,128,128,128,128,clear);
+const quad=(id,light=0,fog=0)=>words(4,id,0,1,light,fog,0,0,64,0,0,64,64,64,
+ 0,0,1,1,...white,0,0,64,64,1,light||fog?1:0,1,0,0,1,1,1);
+const mask=id=>words(7,id,1/64,0,0,1,0,1/64,0,0,0,0,1,1,0,0,0,0);
+function pattern(fn){
+ const buf=Buffer.alloc(128*128*4);
+ for(let i=0;i<buf.length;i+=4)buf.set(fn(i/4%251,i/4%239),i);
+ return buf;
+}
+async function open(compress=false){
+ const dx=require(path.resolve(RK_TEXTURE_DLL));
+ const init=Buffer.alloc(compress?36:32);
+ init.writeBigUInt64LE(BigInt(RK_TEST_HWND));
+ init.writeUInt32LE(64,8);init.writeUInt32LE(64,12);
+ init.writeUInt32LE(1,16);init.writeUInt32LE(1,28);
+ if(compress)init.writeUInt32LE(1,32);
+ dx(0,init);
+ async function send(...buffers){
+  dx(1,Buffer.concat(buffers));
+  for(let n=0;dx(8);n++){
+   assert(n<2000,'DX11 timeout');
+   await new Promise(resolve=>setTimeout(resolve,1));
+  }
+ }
+ async function frame(...buffers){
+  dx(3);await send(...buffers,words(6));
+  const pixels=dx(4);assert.equal(pixels.length,64*64*4);
+  return pixels;
+ }
+ return {dx,frame,send};
+}
+
+test('exact upload packing, swizzles, auxiliary sampling, promotion and release',{skip:disabled},async()=>{
+ const {dx,frame,send}=await open();
+ try{
+  const baseline=dx(5);
+  await send(words(1,3,1,1),Buffer.from([250,170,150,255]));
+  const original=dx(5);
+  for(const [name,bytes,fn] of [
+   ['R8 grayscale',16384,x=>[x,x,x,255]],
+   ['R8 alpha',16384,x=>[0,0,0,x]],
+   ['RG8 grayscale and alpha',32768,(x,y)=>[x,x,x,y]],
+   ['uniform RGBA',4,()=>[177,99,63,128]]
+  ]){
+   const source=pattern(fn),control=Buffer.from(source);
+   // One colored texel forces RGBA8. Compare away from its filter footprint.
+   control.set([3,5,9,255]);
+   await send(...upload(1,source),...upload(2,control));
+   const stats=dx(5);
+   assert.equal(stats.bc7,0);assert.equal(stats.bc7Textures,0);
+   assert.equal(stats.storageSaved,65536-bytes,name);
+   assert.equal(stats.textureBytes-original.textureBytes,65536+bytes);
+   assert.equal(stats.compactTextures,1);
+   for(const draw of [id=>[sprite(id)],id=>[quad(id)],id=>[mask(id),quad(3)],id=>[quad(3,id)],id=>[quad(3,3,id)]]){
+    const a=await frame(screen(),...draw(1));
+    const b=await frame(screen(),...draw(2));
+    assert(a.subarray(512).equals(b.subarray(512)),name+' '+draw);
+   }
+   const before=await frame(screen(),sprite(1));
+   const after=await frame(target(1),screen(),sprite(1));
+   assert(before.equals(after),name+' promotion changed pixels');
+   assert.equal(dx(5).compactTextures,0);
+   await send(words(2,1,2,2));
+   assert.equal(dx(5).textureBytes,original.textureBytes);
+  }
+  await send(words(2,3));
+  assert.equal(dx(5).textureBytes,baseline.textureBytes);
+ }finally{dx(6)}
+});
+
+test('opt-in BC7 decodes on hardware and preserves pixels on target promotion',{skip:disabled},async t=>{
+ const {dx,frame,send}=await open(true);
+ try{
+  const base=dx(5);
+  if(!base.bc7Supported)return t.skip('device has no BC7 sampling');
+  assert.equal(base.bc7,1);
+  const color=Buffer.alloc(128*128*4);
+  const colors=[[11,35,63,255],[251,93,111,255],[255,171,61,255],[0,0,0,0]];
+  for(let y=0;y<128;y++)for(let x=0;x<128;x++)
+   color.set(colors[((x>>2)+(y>>2))%4],4*(x+y*128));
+  await send(...upload(1,color));
+  const stats=dx(5);
+  assert.equal(stats.bc7Textures,1);assert.equal(stats.bc7BytesSaved,49152);
+  assert.equal(stats.compactTextures,0);assert.equal(stats.textureBytes-base.textureBytes,16384);
+  const before=await frame(screen(),sprite(1));
+  for(let y=0;y<64;y++)for(let x=0;x<64;x++){
+   const offset=(x+y*64)*4,expected=colors[((x>>1)+(y>>1))%4];
+   for(let c=0;c<3;c++)assert.equal(before[offset+c],expected[c]);
+  }
+  const after=await frame(target(1),screen(),sprite(1));
+  assert(before.equals(after),'BC7 promotion altered sampled colors');
+  assert.equal(dx(5).bc7Textures,0);assert.equal(dx(5).bc7BytesSaved,0);
+  // Exercise both orders of the BC7 anchor and anti-correlated endpoints.
+  const endpoints=[[255,1,1,255],[1,1,255,255]];
+  for(let y=0;y<128;y++)for(let x=0;x<128;x++)
+   color.set(endpoints[((x>>1)+(y>>2))%2],4*(x+y*128));
+  const striped=await frame(...upload(1,color),screen(),sprite(1));
+  assert.equal(dx(5).bc7Textures,1);
+  for(let y=0;y<64;y++)for(let x=0;x<64;x++){
+   const offset=(x+y*64)*4,expected=endpoints[(x+(y>>1))%2];
+   for(let c=0;c<3;c++)assert.equal(striped[offset+c],expected[c]);
+  }
+  await send(...upload(1,pattern((x,y)=>[x,x,x,y])));
+  assert.equal(dx(5).compactTextures,1);assert.equal(dx(5).bc7Textures,0);
+  // Mutable sources opt out of BC7 even on a compression-enabled device.
+  const mutable=pattern((x,y)=>[x,42,y,255]);
+  const exact=await frame(...upload(1,mutable,13),screen(),sprite(1));
+  assert.equal(dx(5).bc7Textures,0);assert.equal(dx(5).compactTextures,0);
+  assert.equal(dx(5).textureBytes-base.textureBytes,65536);
+  for(let i=0;i<exact.length;i+=4)assert.equal(exact[i+1],42);
+  await send(...upload(1,pattern((x,y)=>[x,x,x,y]),13));
+  assert.equal(dx(5).compactTextures,1);assert.equal(dx(5).bc7Textures,0);
+  assert.equal(dx(5).textureBytes-base.textureBytes,32768);
+  await send(words(2,1));
+  assert.equal(dx(5).textureBytes,base.textureBytes);
+ }finally{dx(6)}
+});

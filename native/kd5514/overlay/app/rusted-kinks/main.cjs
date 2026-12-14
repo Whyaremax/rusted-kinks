@@ -8,7 +8,6 @@ const {pathToFileURL}=require('node:url');
 const {defaults,preferences,page,validate}=require('./options.cjs');
 
 const root=app.getAppPath();
-const sha=file=>createHash('sha256').update(readFileSync(path.join(root,file))).digest('hex');
 const supported=new Set([
  '2142f55f0d58cbeb9136a061cdb76e7b856a7eb6716d10643b9ab97061267bab',
  '9278bc3df9bce14dd8a7d23d1f57875a55f2455377409b88df84bdf6660291cc'
@@ -16,12 +15,13 @@ const supported=new Set([
 function install(){
  const linux=process.platform==='linux';
  if((!linux&&process.platform!=='win32')||process.arch!=='x64')return;
- const bundle=sha('out/main.js');
+ let script=readFileSync(path.join(root,'out/main.js'));
+ const bundle=createHash('sha256').update(script).digest('hex');
  if(!supported.has(bundle))return;
  const prefs=preferences(app.getPath('userData'));
  const nativeBackend=linux?'vulkan':'dx11';
  const available=value=>linux?{...value,renderer:value.renderer==='on12'?'pixi':value.renderer,
-  samples:1,portraits:false}:value;
+  portraits:false}:value.samples===64?{...value,samples:32}:value;
  const requested=available(prefs.read()),running={...requested};
  const html=readFileSync(path.join(root,'index.html'),'utf8');
  page(html,running);
@@ -58,10 +58,15 @@ function install(){
    app.commandLine.appendSwitch(name,value);
   }
  }
+ // The native child window presents the game itself. Only Chromium's
+ // surrounding page needs software composition. Leave WebGL available.
+ if(!linux&&running.renderer==='native'&&running.leanUI)
+  app.commandLine.appendSwitch('disable-gpu-compositing');
  const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
  const assets=streaming?require('./archives.cjs'):null;
  const sourcePage=typeof require('electron').protocol.handle==='function'?
-  require('./game-source.cjs')(bundle,assets):html=>html;
+  require('./game-source.cjs')(bundle,assets,script):html=>html;
+ script=null;
  if(assets)assets.install(check);
  app.whenReady().then(()=>{
   const s=session.defaultSession,filePath=path.join(__dirname,'bridge.cjs');
@@ -99,7 +104,8 @@ function install(){
    if(running.renderer==='native'){
     try{
      const scale=running.profile==='desktop'?2:1;
-     const args=Buffer.alloc(24);
+     const grid=typeof running.samples==='string'?Number(running.samples.slice(2)):1;
+     const args=Buffer.alloc(running.bc7?36:grid>1?32:24);
      const handle=win.getNativeWindowHandle();
      if(linux){
       // Electron supplies a 32-bit XID. Zero selects offscreen tests only.
@@ -108,12 +114,17 @@ function install(){
       args.writeUInt32LE(xid,0);
      }else handle.copy(args,0,0,8);
      args.writeUInt32LE(2000*scale,8);args.writeUInt32LE(1000*scale,12);
-     args.writeUInt32LE(running.samples,16);args.writeUInt32LE(Number(running.portraits),20);
+     args.writeUInt32LE(grid>1?1:running.samples,16);
+     args.writeUInt32LE(Number(grid===1&&running.portraits),20);
+     if(args.length>=32)args.writeUInt32LE(grid,28);
+     if(running.bc7)args.writeUInt32LE(1,32);
      dx=linux?require('./kdvk.node'):require('./kd11-aa.node');
      try{info=dx(0,args)}catch(err){
-      if(linux||running.samples!==16)throw err;
-      args.writeUInt32LE(4,16);
-      info=dx(0,args);
+      if(running.samples===1&&!running.bc7)throw err;
+      // A driver can reject an allocation after the initial budget check.
+      console.warn('Retrying native graphics with AA and BC7 off.',err);
+      args.fill(0,16);args.writeUInt32LE(1,16);
+      info=dx(0,args.subarray(0,24));
      }
     }catch(err){
      try{closeNative()}catch(cleanup){console.warn('Native graphics cleanup failed',cleanup)}
@@ -124,7 +135,7 @@ function install(){
    return load('rk5514.html',opts);
   };
   for(const event of ['restore','show','resize','enter-full-screen','leave-full-screen'])
-   win.on(event,()=>{if(active&&dx)dx(7)});
+   win.on(event,()=>{if(active&&dx){dx(7);win.webContents.send?.('kd11-refresh')}});
   win.webContents.on('before-input-event',(e,key)=>{
    if(key.type!=='keyDown'||key.key!=='F8'||key.isAutoRepeat)return;
    e.preventDefault();
