@@ -9,7 +9,7 @@ root = base.parents[1]
 source = base / 'overlay' / 'app'
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
 for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js',
-             'scene.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
+             'reports.js', 'scene.js', 'power.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
     files[key] = source / key
 files['rusted-kinks/kd11-aa.node'] = base / 'kd11.node'

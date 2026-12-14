@@ -43,6 +43,6 @@ function page(html,options){
  return base.replace(pixi,native?tag('scene'):pixi).replace(filters,native?'':filters)
    .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+
     tag('power',' data-mode="'+profile+'"')+(native?'':tag('KDPlay5514'))+
-    tag('models')+(turns?tag('kd5514-turns'):'')+tag('settings'));
+    tag('models')+(turns?tag('kd5514-turns'):'')+tag('reports')+tag('settings'));
 }
 module.exports={choices,defaults,validate,preferences,page};
