@@ -20,7 +20,7 @@ files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 # beside the existing notices and keep the original release archive intact.
 for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h'):
     files['rusted-kinks/legal/source/' + name] = base / name
-out = base / 'dist' / 'Rusted-Kinks-v0.1.7-KD-5.5.14-Windows-x64.zip'
+out = base / 'dist' / 'Rusted-Kinks-v0.1.7.1-KD-5.5.14-Windows-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 binary = payload['resources/app/rusted-kinks/kd11-aa.node']

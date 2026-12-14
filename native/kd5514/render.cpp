@@ -510,6 +510,15 @@ struct Engine {
      require(current&&clear==1&&x<=8192&&y<=8192&&tw&&th&&left%16==0&&top%16==0&&left+tw<=x&&top+th<=y);
     }
     if(current&&(!textures.count(current)||textures.at(current).w!=tw||textures.at(current).h!=th))create(current,tw,th,nullptr);
+    // An uploaded source can subsequently become a render destination.
+    // Preserve its contents for incremental draws, but never repurpose atlas pages.
+    if(current&&!textures.at(current).target){
+     const auto& source=textures.at(current);
+     require(!source.page);
+     auto original=source.pixels;
+     create(current,tw,th,nullptr);
+     if(clear!=1)ctx->CopyResource(textures.at(current).pixels.Get(),original.Get());
+    }
     auto& t=textures.at(current);require(t.target.Get()!=nullptr);
     if(current){
      if(op==8||t.coverage.width)previousLayers.clear();
