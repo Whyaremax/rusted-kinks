@@ -15,7 +15,7 @@ base = Path(__file__).resolve().parent
 root = base.parents[1]
 source = base / 'overlay' / 'app'
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
-for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js',
+for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js', 'mod-compat.js',
              'game-source.cjs', 'frame-patches.cjs', 'save-queue.cjs', 'texture-pool.js', 'atlas-lifetime.js',
              'reports.js', 'scene.js', 'upload-worker.js', 'power.js', 'meter.js', 'models.js', 'KDPlay5514.js', 'KDRegions5514.js', 'kd5514-turns.js'):
     key = 'rusted-kinks/' + name
@@ -40,7 +40,7 @@ else:
     for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1'):
         files[sources + name] = base / name
 platform = 'Linux' if linux else 'Windows'
-out = base / 'dist' / f'Rusted-Kinks-v0.1.7.4-KD-5.5.14-{platform}-x64.zip'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.5-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 binary = payload['resources/app/' + native]

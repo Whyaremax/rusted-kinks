@@ -15,10 +15,16 @@ function part(s,name){
  return s.slice(start,s.indexOf('\n}',start)+2);
 }
 test('UTF-8 bundle matches sequential patches including autosaves inside DrawGame',opt,()=>{
- const bytes=Buffer.from(source),saved=save(patched);
+ const bytes=Buffer.from(source);
+ let saved=save(patched);
+ const registration=loader.compatPlan(saved);
+ assert.equal(registration.length,3);
+ for(const [at,end,text] of registration.reverse())
+  saved=saved.slice(0,at)+text+saved.slice(end);
+ assert.match(saved,/RKModCompat\?\.install\(\)/);
  assert.ok(patchBundle(bytes,false).equals(Buffer.from(saved)));
- if(source.includes('let modFiles = await API.getMods();'))
-  assert.ok(patchBundle(bytes,true).equals(Buffer.from(loader(saved))));
+ assert.ok(patchBundle(bytes,true).equals(Buffer.from(loader(saved))));
+ new vm.Script(loader(saved));
  assert.ok(bytes.equals(Buffer.from(source)));
 });
 test('5.5.14 frame changes are line stable and skip changed implementations',opt,()=>{

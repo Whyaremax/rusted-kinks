@@ -43,6 +43,40 @@ function runtime(mode='laptop',idleFrames=false){
  };`+source.slice(end),box);
  return {...box.window.PIXI,lab:box.window.lab,stats:box.window.KDNative,box};
 }
+test('native assets resolve descriptor aliases, arrays, progress and reloading',async()=>{
+ const {box,Assets}=runtime();
+ let reads=0;
+ box.Image=class {
+  set src(v){this.url=v;reads++;this.naturalWidth=16;this.naturalHeight=8;this.onload()}
+  get src(){return this.url}
+ };
+ const progress=[];
+ Assets.add(['a','b'],{src:'mod.png'});
+ assert.equal(Assets.resolver.resolve('a').src,'mod.png');
+ const result=await Assets.load(['a',{src:'b',alias:['c','d']}],x=>progress.push(x));
+ assert.deepEqual(progress,[0.5,1]);
+ assert.equal(result.a,result.b);
+ assert.equal(Assets.get('c'),result.a);
+ assert.equal(Assets.get(['b','d']).d,result.a);
+ assert.equal(result.a.width,16);
+ assert.equal(reads,1);
+ await Assets.unload('a');
+ assert.equal(Assets.get('d'),undefined);
+ assert.equal(result.a.destroyed,true);
+ assert.notEqual(await Assets.load('b'),result.a);
+ assert.equal(reads,2);
+ await assert.rejects(Assets.load({}),/asset URL/);
+});
+test('native non-atlas JSON returns data and retries after an unavailable file',async()=>{
+ const {box,Assets}=runtime();
+ let reads=0;
+ box.fetch=async()=>({ok:++reads>1,json:async()=>({value:77})});
+ await assert.rejects(Assets.load('data.json'),/Missing atlas/);
+ assert.equal((await Assets.load({src:'data.json',alias:'data'})).value,77);
+ assert.equal(Assets.get('data').value,77);
+ await Assets.unload(['data']);
+ assert.equal(Assets.get('data.json'),undefined);
+});
 test('the native window yields to the crash report and returns even with no new frames',()=>{
  const {box,lab}=runtime();
  const report={id:'kinky-dungeon-crash-report'},updates=[];

@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
-const {preferences,defaults,validate,page}=require('./overlay/app/rusted-kinks/options.cjs');
+const {preferences,defaults,validate,effective,page}=require('./overlay/app/rusted-kinks/options.cjs');
 const html=['Game/pixi.min.js','Scripts/lib/pixi-filters.js','./kd-hybrid/kd-hybrid-bootstrap.js','./KDRegions5514.js',
  './out/main.js','./KDPlay5514.js','./kd5514-turns.js','./other-mod.js'].map(s=>'<script src="'+s+'"></script>').join('');
 test('keep third-party integrations, load one graphics backend and gate turns',()=>{
@@ -12,6 +12,9 @@ test('keep third-party integrations, load one graphics backend and gate turns',(
   assert.equal(s.includes('rusted-kinks/scene.js'),renderer==='native');
   assert.equal(s.includes('rusted-kinks/KDRegions5514.js'),renderer!=='native');
   assert.equal(s.split('rusted-kinks/power.js" data-mode="battery"').length,2);
+  assert.equal(s.split('rusted-kinks/mod-compat.js').length,2);
+  assert(s.indexOf('out/main.js')<s.indexOf('rusted-kinks/mod-compat.js'));
+  assert(s.indexOf('rusted-kinks/mod-compat.js')<s.indexOf('rusted-kinks/power.js'));
   assert.equal(s.includes('rusted-kinks/KDPlay5514.js'),renderer!=='native');
   assert.equal(s.split('rusted-kinks/models.js').length,2);
   assert(s.indexOf('out/main.js')<s.indexOf('rusted-kinks/models.js'));
@@ -133,12 +136,65 @@ test('MSAA skips driver gaps before square SSAA grids, stops at memory limit, th
   }
  }
 });
+test('Battery saver disables AA at launch and preserves the requested settings on disk',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rk-battery-'));
+ const p=preferences(dir);
+ t.after(()=>{fs.rmSync(path.join(dir,'rusted-kinks.graphics.json'),{force:true});fs.rmdirSync(dir)});
+ for(const renderer of ['native','pixi','on12']){
+  const chosen={...defaults,renderer,samples:'ss3',profile:'battery',fps:144,bc7:true,idleFrames:true,leanUI:false};
+  p.save(chosen);
+  assert.deepEqual(effective(Object.freeze(p.read())),{...chosen,samples:1,portraits:false});
+  assert.deepEqual(p.read(),chosen);
+  for(const profile of ['desktop','laptop']){
+   const restored={...p.read(),profile};
+   assert.deepEqual(effective(restored),restored);
+  }
+ }
+ assert.throws(()=>effective({...defaults,profile:'battery',samples:'ss0'}));
+});
+test('Battery saver explains active limits with no spurious restart or hardware warnings',async()=>{
+ const requested={...defaults,renderer:'native',profile:'battery',samples:4,fps:120};
+ const info={msaaMask:7,maxSide:16384,aaBytes:2**30,samples:1,portraitAA:false};
+ const m=menu(effective(requested),{requested,info});
+ assert.match(m.notes.join(' '),/Battery saver turns off AA/);
+ assert.doesNotMatch(m.notes.join(' '),/limited by device|Saved\. Restart|AA buffer/);
+ for(const key of ['samples','portraits']){
+  assert(m.row(key).block());assert.match(m.row(key).name,/Off/);
+  await m.click(key);assert.equal(m.saved,undefined);
+ }
+ m.select('Performance');
+ assert.match(m.row('profile').name,/Battery saver/);
+ assert.match(m.row('fps').name,/30 FPS/);
+ assert.match(m.notes.join(' '),/10 FPS when idle/);
+ assert(m.row('fps').block());
+ await m.click('turns');
+ assert.equal(m.saved.samples,4);assert.equal(m.saved.portraits,true);assert.equal(m.saved.fps,120);
+ await m.click('profile');
+ assert.equal(m.saved.profile,'desktop');assert.match(m.row('fps').name,/120 FPS/);
+ m.select('Graphics');
+ assert.match(m.row('samples').name,/4x MSAA/);assert.match(m.row('portraits').name,/On/);
+ assert(!m.row('samples').block());assert(!m.row('portraits').block());
+});
+test('Battery saver is discoverable for Pixi and Vulkan and reports their frame limits',async()=>{
+ for(const nativeBackend of ['dx11','vulkan']){
+  const m=menu(defaults,{nativeBackend});
+  assert.match(m.notes.join(' '),/Performance > Profile for Battery saver/);
+  m.select('Performance');await m.click('profile');await m.click('profile');
+  assert.equal(m.saved.profile,'battery');
+  assert.match(m.notes.join(' '),/2000 x 1000 canvas with AA off/);
+  assert.match(m.notes.join(' '),/10 FPS/);
+  if(nativeBackend==='dx11')assert.match(m.row('fps').name,/30 FPS/);
+  else assert.match(m.notes.join(' '),/30 FPS/);
+ }
+});
 test('grid limits follow profile changes and the driver maximum',async()=>{
- const running={...defaults,renderer:'native',profile:'battery',samples:'ss8'};
+ const running={...defaults,renderer:'native',profile:'laptop',samples:'ss8'};
  const info={msaaMask:1,maxSide:16384,aaBytes:2**30,samples:1,grid:8};
  const m=menu(running,{info});
  assert.match(m.notes.join(' '),/64x SSAA/);
  m.select('Performance');await m.click('profile');
+ assert.equal(m.saved.profile,'battery');assert.equal(m.saved.samples,'ss8');
+ await m.click('profile');assert.equal(m.saved.profile,'desktop');
  assert.equal(m.saved.samples,'ss4');m.select('Graphics');
  await m.click('samples');assert.equal(m.saved.samples,1);
  assert.throws(()=>validate({...running,samples:'ss0'}));

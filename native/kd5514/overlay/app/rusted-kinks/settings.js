@@ -8,16 +8,21 @@
  const vulkan=api.nativeBackend==='vulkan';
  const renderers=vulkan?{pixi:'PixiJS',native:'Native Vulkan'}:
   {pixi:'PixiJS / DX11',native:'Native DX11',on12:'PixiJS / 11 on 12'};
- const profiles={desktop:'Desktop',laptop:'Laptop',battery:'Battery'};
+ const profiles={desktop:'Desktop',laptop:'Laptop',battery:'Battery saver'};
+ const rates={laptop:[60,30],battery:[30,10]};
  let saving=false,failed=false;
  const enabled=()=>settings.renderer==='native';
- const pending=()=>Object.keys(settings).some(k=>settings[k]!==active[k]);
+ const battery=()=>settings.profile==='battery';
  const caps=api.info;
  const actual=caps?.grid>1?'ss'+caps.grid:(caps?.samples||1);
  // A saved setting from a different GPU or the old hybrid mode can exceed
  // this device's limit. Cycle from the mode that actually initialized.
- const limited=caps?.maxSide&&actual!==active.samples;
+ const limited=active.profile!=='battery'&&caps?.maxSide&&actual!==active.samples;
  if(limited)settings.samples=active.samples=actual;
+ // Compare to the saved choices at launch. Battery saver temporarily
+ // disables AA, which by itself should never prompt for another restart.
+ const initial={...settings,renderer:active.renderer};
+ const pending=()=>Object.keys(settings).some(k=>settings[k]!==initial[k]);
  const grid=v=>typeof v==='string'?Number(v.slice(2)):1;
  const label=v=>grid(v)>1?grid(v)**2+'x SSAA':v>1?v+'x MSAA':'Off';
  const width=profile=>profile==='desktop'?4000:2000;
@@ -31,7 +36,7 @@
    list.push('ss'+n);
   return list;
  }
- const msaa=()=>enabled()&&grid(settings.samples)===1&&settings.samples>1;
+ const msaa=()=>enabled()&&!battery()&&grid(settings.samples)===1&&settings.samples>1;
  const current=()=>renderers[active.renderer]+' / '+profiles[active.profile]+
   (caps?' / '+(actual===1?'AA off':label(actual)):'');
  function status(){
@@ -53,7 +58,7 @@
     if(saving||blocked())return true;
     const list=typeof options==='function'?options():options;
     const next={...settings,[key]:list[(list.indexOf(settings[key])+1)%list.length]};
-    if(key==='profile'&&caps?.maxSide&&!modes(next.profile).includes(next.samples)){
+    if(key==='profile'&&next.profile!=='battery'&&caps?.maxSide&&!modes(next.profile).includes(next.samples)){
      const legal=modes(next.profile).filter(v=>grid(next.samples)>1?
       grid(v)<=grid(next.samples)&&typeof v==='string':typeof v==='number'&&v<=next.samples);
      next.samples=legal[legal.length-1]||1;
@@ -67,9 +72,9 @@
   button('renderer','Renderer',Object.keys(renderers),v=>renderers[v])
  ];
  graphics.push(button('samples','Anti-aliasing',()=>modes(settings.profile),
-  v=>enabled()?label(v):'Native only',()=>!enabled()||!caps?.maxSide));
+  v=>battery()?'Off':enabled()?label(v):'Native only',()=>battery()||!enabled()||!caps?.maxSide));
  if(!vulkan)graphics.push(button('portraits','Portrait AA',[true,false],
-  v=>grid(settings.samples)>1?'Included':msaa()?(v?'On':'Off'):'Needs MSAA',()=>!msaa()));
+  v=>battery()?'Off':grid(settings.samples)>1?'Included':msaa()?(v?'On':'Off'):'Needs MSAA',()=>!msaa()));
  const unsupported=()=>active.renderer==='native'&&!caps?.bc7Supported;
  graphics.push(button('bc7','BC7 textures',[false,true],
   v=>!enabled()?'Native only':v?'On':unsupported()?'Unavailable':'Off',
@@ -81,8 +86,8 @@
  if(!vulkan)performanceRows.push(button('leanUI','Low memory UI',[true,false],
   v=>enabled()?(v?'On':'Off'):'Native only',()=>!enabled()));
  if(!vulkan)performanceRows.push(
-  button('fps','Frame limit',[60,90,120,144,0],v=>!enabled()?'Native only':
-   settings.profile!=='desktop'?'Profile':v?v+' FPS':'Display',()=>!enabled()||settings.profile!=='desktop'),
+  button('fps','Frame limit',[60,90,120,144,0],v=>rates[settings.profile]?rates[settings.profile][0]+' FPS':
+   !enabled()?'Native only':v?v+' FPS':'Display',()=>!enabled()||settings.profile!=='desktop'),
   button('idleFrames','Idle menus',[false,true],v=>!enabled()?'Native only':v?'On':'Off',()=>!enabled()),
   {type:'button',refvar:'RK5514_meter',
    get name(){return 'Frame meter  '+(window.KDNative?.meter?.visible?'On':'Off')},
@@ -128,35 +133,37 @@
    return;
   }
   if(selected==='Graphics'){
-   help(0,!enabled()?'Uses PixiJS for mod compatibility':vulkan?'Requires X11 or XWayland':'Enables MSAA settings');
-   const aa=settings.samples,n=grid(aa);
-   help(1,!enabled()?'Switch to native for AA':!caps?.maxSide?'Restart to detect GPU limits':
+   help(0,!enabled()?'Uses PixiJS for mod compatibility':vulkan?'Requires X11 or XWayland':'Uses DirectX 11');
+   const aa=battery()?1:settings.samples,n=grid(aa);
+   help(1,battery()?'Battery saver turns off AA':!enabled()?'Switch to native for AA':!caps?.maxSide?'Restart to detect GPU limits':
     n>1?n+' x '+n+' grid, '+width(settings.profile)*n+' x '+width(settings.profile)*n/2:
     'Cycles through MSAA then SSAA');
-   if(!vulkan)help(2,n>1?'SSAA covers the whole scene':'Smooths character layers');
+   if(!vulkan)help(2,battery()?'Your AA choices stay saved':n>1?'SSAA covers the whole scene':'Smooths character layers');
    const row=vulkan?2:3;
    help(row,'with this setting you may have');
    help(row+.5,'improved vram usage but in exchange,');
    help(row+1,'image will be noisy');
+   help(5,'Performance > Profile for Battery saver');
    if(enabled()&&aa!==1)
     help(6,'AA buffer ~'+Math.round(bytes(aa,settings.profile)/1048576)+' MiB');
   }else{
-   help(0,settings.profile==='desktop'?(enabled()?'4000 x 2000 game canvas':'Uses your game resolution'):'2000 x 1000 game canvas');
+   help(0,battery()?'2000 x 1000 canvas with AA off':settings.profile==='desktop'?
+    (enabled()?'4000 x 2000 game canvas':'Uses your game resolution'):'2000 x 1000 game canvas');
    help(1,'Reduces work between turns');
    if(!vulkan)help(2,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
-   const rates={laptop:[60,30],battery:[30,15]}[settings.profile];
+   const rate=rates[settings.profile];
    if(!vulkan){
-    help(3,rates?'Up to '+rates[0]+' FPS, '+rates[1]+' idle. Background 10-15':
+    help(3,battery()?'10 FPS when idle or in background':rate?'Up to 30 idle, 10-15 in background':
      'Display uses your screen refresh rate');
     help(4,'Reduces work in inventory and pause');
     help(5,window.KDNative?.meter?'F9 toggles live DX11 stats':'Start in Native DX11 to use F9');
-   }else if(rates){
+   }else if(rate){
     const row=2;
     DrawTextFitKD('Frame limits',1085,222+80*row,370,KDBaseWhite,undefined,27);
-    help(row,'Up to '+rates[0]+' FPS in play, '+rates[1]+' when idle');
+    help(row,'Up to '+rate[0]+' FPS in play, '+rate[1]+' when idle');
     DrawTextFitKD('Background limits',1085,302+80*row,370,KDBaseWhite,undefined,27);
-    help(row+1,'15 FPS unfocused, 10 when hidden');
-   }else help(2,'Laptop and Battery limit idle FPS');
+    help(row+1,battery()?'Up to 10 FPS in background':'15 FPS unfocused, 10 when hidden');
+   }else help(2,'Laptop and Battery saver limit idle FPS');
   }
   DrawTextFitKD('Running  '+current(),1140,702,500,KDBaseWhite,undefined,26);
   DrawTextFitKD(status(),1140,782,500,KDBaseWhite,undefined,27);

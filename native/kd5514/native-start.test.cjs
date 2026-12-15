@@ -12,7 +12,7 @@ const html=['Game/pixi.min.js','Scripts/lib/pixi-filters.js','./out/main.js']
 const bundle='2142f55f0d58cbeb9136a061cdb76e7b856a7eb6716d10643b9ab97061267bab';
 
 async function launch({platform='linux',display=':1',renderer='native',profile='desktop',
-                       fail=false,xid=1024,bc7=false,leanUI=true,samples=16}={}){
+                       fail=false,xid=1024,bc7=false,leanUI=true,samples=16,source=false}={}){
  const root=path.dirname(dir),calls=[],addons=[],switches={},preloads=[],api={};
  const prefs={read:()=>({...options.defaults,renderer,profile,samples,bc7,leanUI}),save:x=>x};
  const app=Object.assign(new EventEmitter(),{
@@ -31,7 +31,7 @@ async function launch({platform='linux',display=':1',renderer='native',profile='
  ipcMain.handle=(key,callback)=>handlers.set(key,callback);
  const sender={sender:win.webContents,senderFrame:win.webContents.mainFrame};
  const electron={
-  app,ipcMain,protocol:{},session:{defaultSession:platform==='linux'?
+  app,ipcMain,protocol:source?{handle(){}}:{},session:{defaultSession:platform==='linux'?
    {registerPreloadScript:({type,filePath})=>{assert.equal(type,'frame');preloads.push(filePath)}}:
    {getPreloads:()=>[],setPreloads:list=>preloads.push(...list)}},
   ipcRenderer:{
@@ -46,6 +46,10 @@ async function launch({platform='linux',display=':1',renderer='native',profile='
   if(key==='node:fs')return {readFileSync:()=>html};
   if(key==='node:crypto')return {createHash:()=>({update:()=>({digest:()=>bundle})})};
   if(key==='./options.cjs')return {...options,preferences:()=>prefs};
+  if(key==='./game-source.cjs')return (_,assets,script,battery)=>{
+   api.sourceBattery=battery;
+   return html=>html;
+  };
   if(key==='../electron.js')return {};
   if(key.endsWith('.node')){
    addons.push(key);
@@ -121,6 +125,31 @@ test('the native bridge requests a single-sampled SSAA grid on both platforms',a
   const {calls}=await launch({platform,samples:'ss3'});
   assert.equal(calls[0][1].length,32);
   assert.deepEqual([16,20,28].map(i=>calls[0][1].readUInt32LE(i)),[1,0,3]);
+ }
+});
+test('battery skips runtime AA allocations and preserves preferences for later launches',async()=>{
+ for(const platform of ['win32','linux']){
+  for(const samples of [8,'ss4']){
+   const {calls,rustedGraphics:g}=await launch({platform,samples,profile:'battery'});
+   const args=calls[0][1];
+   assert.equal(args.length,24);
+   assert.deepEqual([8,12,16,20].map(offset=>args.readUInt32LE(offset)),[2000,1000,1,0]);
+   assert.equal(g.requested.samples,samples);
+   assert.equal(g.requested.portraits,platform==='win32');
+   assert.equal(g.running.samples,1);
+   assert.equal(g.running.portraits,false);
+   const saved=await g.save({...g.requested,profile:'desktop'});
+   assert.equal(saved.samples,samples);
+   assert.equal(saved.portraits,platform==='win32');
+  }
+ }
+});
+test('only the battery profile requests the Pixi power hint',async()=>{
+ for(const profile of ['desktop','laptop','battery']){
+  const {sourceBattery,rustedGraphics:g}=await launch({platform:'win32',renderer:'pixi',profile,source:true});
+  assert.equal(sourceBattery,profile==='battery');
+  assert.equal(g.requested.profile,profile);
+  assert.equal(g.running.renderer,'pixi');
  }
 });
 test('BC7 keeps the SSAA grid and the reserved word on both platforms',async()=>{

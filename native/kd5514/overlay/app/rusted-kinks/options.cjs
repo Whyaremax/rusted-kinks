@@ -16,6 +16,16 @@ function validate(input){
  }
  return out;
 }
+// Apply overrides to the launch copy only. Keep the selected AA and
+// portrait preferences for when the player switches profiles.
+function effective(requested){
+ const running=validate(requested);
+ if(running.profile==='battery'){
+  running.samples=1;
+  running.portraits=false;
+ }
+ return running;
+}
 function preferences(dir){
  const file=path.join(dir,'rusted-kinks.graphics.json');
  function read(){
@@ -43,8 +53,8 @@ function page(html,options){
  const base=html.replace(/<script src="\.\/(?:KD(?:Play|Regions)5514|kd5514-turns)\.js"[^>]*><\/script>/g,'');
  const tag=(name,attrs='')=>'<script src="./rusted-kinks/'+name+'.js"'+attrs+'></script>';
  return base.replace(pixi,native?tag('scene'):pixi).replace(filters,native?'':filters)
-   .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+
+   .replace(main,(native?'':tag('KDRegions5514')) +tag('archives')+main+tag('mod-compat')+
     tag('power',' data-mode="'+profile+'"')+(native?tag('meter'):tag('KDPlay5514'))+
     tag('models')+tag('texture-pool')+tag('atlas-lifetime')+(turns?tag('kd5514-turns'):'')+tag('reports')+tag('settings'));
 }
-module.exports={choices,defaults,validate,preferences,page};
+module.exports={choices,defaults,validate,effective,preferences,page};

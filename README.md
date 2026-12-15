@@ -4,7 +4,7 @@ performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experim
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
-[windows 0.1.7.4](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.4/Rusted-Kinks-v0.1.7.4-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.4)
+[windows 0.1.7.5](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.5/Rusted-Kinks-v0.1.7.5-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.5)
 
 ## how to install
 
@@ -12,7 +12,15 @@ close kd. open the zip and drag the `resources` folder into the folder where `Ki
 
 on linux drag the `resources` folder into the folder where `kinkydungeon` is and merge it.
 
-updating from 0.1.7, 0.1.7.1 or 0.1.7.2? same thing. you should be able safely override them
+updating from an older 0.1.7 build? same thing.
+
+## in 0.1.7.5
+
+bundled kd legacy compat. keep your regular mod zips in Mods like usual. you don't need the separate legacy compat zip with this build.
+
+fixed some mods trying to load their images before kd got to them. this includes rika's custom restraints, appendix and ring gags. also fixed some native pixi calls for loading images and sprite sheets. if you're making a mod you can keep using kd's normal mod api.
+
+tested with 24 mods together on windows. some old items only have art for the old avatar system. i used similar kd models where i could, so some look different and a few still have no portrait layer. mods that need custom webgl shaders should stick to pixi.
 
 ## in 0.1.7.3
 
@@ -64,7 +72,11 @@ restart with native on and click **Anti-aliasing**. once you go past the highest
 
 ## playing on a laptop?
 
-use **Laptop**. it caps the game at 60 fps and drops to 30 when idle so your lap does not get fried. **Battery** caps it at 30 fps and drops to 15 when idle hoping for more battery efficiency. both use a 2000 x 1000 canvas.
+**Laptop** caps the game at 60 fps and drops to 30 when idle. both laptop profiles use a 2000 x 1000 canvas.
+
+on windows 0.1.7.5 go to **Mod Configuration > Rusted Kinks > Performance > Profile**, click through to **Battery saver** and restart kd. it aims for 30 fps in game and 10 when idle or tabbed out. moving the mouse or pressing a key wakes it back up. loading still runs at full update speed.
+
+this turns off native aa and pixi canvas aa while on battery saver. pixi also asks for the low power gpu. your driver decides which gpu it actually uses. switch profiles and restart to get your aa settings back.
 
 ## building it yourself
 

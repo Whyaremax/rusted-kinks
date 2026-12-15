@@ -94,7 +94,7 @@ class Texture{
   if(x instanceof Texture)return x;
   if(x instanceof BaseTexture)return new Texture(x);
   if(typeof x!=='string')return x?new Texture(new BaseTexture(x,opts)):Texture.EMPTY;
-  if(textures[x]&&!textures[x].destroyed)return textures[x];
+  if(textures[x]&&!textures[x].destroyed&&!textures[x].baseTexture.destroyed)return textures[x];
   const img=new Image(),base=new BaseTexture(img,opts),t=new Texture(base);
   const url=aliases.get(x)||x;
   t.ready=loadImage(img,url).then(()=>{
@@ -143,7 +143,9 @@ function loadImage(img,url){
 }
 async function atlas(url,scaleMode,linked=false){
  const res=await fetch(url);if(!res.ok)throw Error('Missing atlas '+url);
- const a=await res.json(),dir=absolute(url),img=new Image();const loading=loadImage(img,new URL(a.meta.image,dir).href);
+ const a=await res.json();
+ if(!a?.frames||!a.meta?.image)return a;
+ const dir=absolute(url),img=new Image();const loading=loadImage(img,new URL(a.meta.image,dir).href);
  const siblings=linked?[]:(a.meta.related_multi_packs||[]).map(n=>atlas(new URL(n,dir).href,scaleMode,true));
  await loading;
  const r=Number(a.meta.scale)||1,base=new BaseTexture(img,{resolution:r,scaleMode});
@@ -151,16 +153,63 @@ async function atlas(url,scaleMode,linked=false){
  const sheet=new Spritesheet(base,a);await sheet.parse();
  sheet.linkedSheets=await Promise.all(siblings);return sheet;
 }
-const Assets={cache,init:async()=>{},resolver:{add:(k,v)=>{const u=typeof v==='string'?v:v?.src;if(typeof u==='string')aliases.set(k,u)}},
- async load(key){
-  if(loads.has(key))return loads.get(key);
-  const url=aliases.get(key)||key;
-  const task=/\.json(?:$|\?)/i.test(url)?atlas(url,BaseTexture.defaultOptions.scaleMode):Texture.fromURL(url);
-  loads.set(key,task);try{const value=await task;cache.set(key,value);return value}catch(e){loads.delete(key);console.warn("Atlas error "+key+" "+e.stack);throw e}
+const assetName=key=>typeof key==='string'?key:key?.src;
+const assetNames=k=>Array.isArray(k)?k:[k];
+const resolver={
+ add(keys,value){
+  const url=assetName(Array.isArray(value)?value[0]:value);
+  if(typeof url==='string')for(const key of assetNames(keys))aliases.set(key,url);
+ },
+ hasKey:key=>aliases.has(key),
+ resolve:key=>({src:aliases.get(key)||key}),
+ resolveUrl:key=>aliases.get(key)||key
+};
+const Assets={cache,init:async()=>{},resolver,add:resolver.add,
+ get(key){
+  if(Array.isArray(key))return Object.fromEntries(key.map(k=>[k,this.get(k)]));
+  return cache.get(key)??cache.get(resolver.resolveUrl(key));
+ },
+ async load(request,progress){
+  if(Array.isArray(request)){
+   let done=0;
+   return Object.fromEntries(await Promise.all(request.map(async item=>{
+    const result=await this.load(item);
+    progress?.(++done/request.length);
+    return [assetName(item),result];
+   })));
+  }
+  const key=assetName(request);
+  if(!key||typeof key!=='string')throw TypeError('Expected an asset URL or {src}');
+  const url=resolver.resolveUrl(key);
+  if(request.alias)resolver.add(request.alias,url);
+  let task=loads.get(url);
+  if(!task){
+   task=/\.json(?:$|[?#])/i.test(url)?atlas(url,BaseTexture.defaultOptions.scaleMode):Texture.fromURL(url,request.data);
+   loads.set(url,task);
+  }
+  let value;
+  try{value=await task}catch(e){if(loads.get(url)===task)loads.delete(url);throw e}
+  if(loads.get(url)===task){
+   cache.set(url,value);
+   cache.set(key,value);
+   if(request.alias)for(const alias of assetNames(request.alias))cache.set(alias,value);
+  }
+  progress?.(1);
+  return value;
  },
  async unload(key){
-  const a=cache.get(key);loads.delete(key);cache.delete(key);
-  if(a?.textures)for(const sheet of [a,...a.linkedSheets]){
+  if(Array.isArray(key))return Promise.all(key.map(k=>this.unload(k)));
+  key=assetName(key);
+  const url=resolver.resolveUrl(key),a=cache.get(key)??cache.get(url);
+  loads.delete(url);cache.delete(key);cache.delete(url);
+  if(a===undefined)return;
+  for(const [alias,src] of aliases)if(src===url&&cache.get(alias)===a)cache.delete(alias);
+  if(a instanceof Texture){
+   for(const id of a.textureCacheIds)if(textures[id]===a)delete textures[id];
+   if(bases[url]===a.baseTexture)delete bases[url];
+   a.destroy(true);
+  }
+  if(a instanceof Spritesheet)for(const sheet of [a,...a.linkedSheets]){
    for(const [k,t] of Object.entries(sheet.textures))if(textures[k]===t){delete textures[k];cache.delete(k);t.destroy()}
    delete bases[sheet.baseTexture.resource.src];sheet.baseTexture.destroy();
   }

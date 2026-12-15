@@ -5,10 +5,12 @@ const {readFileSync}=require('node:fs');
 const {createHash}=require('node:crypto');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
-const {defaults,preferences,page,validate}=require('./options.cjs');
+const {defaults,effective,preferences,page,validate}=require('./options.cjs');
 
 const root=app.getAppPath();
 const supported=new Set([
+ // KD Hybrid's 5.5.14 source-mode install, with archive hooks already in place.
+ 'cae7b1072ad36ea9fa107ab63cd43fe0ea05fa89b65133e978e733e637713076',
  '2142f55f0d58cbeb9136a061cdb76e7b856a7eb6716d10643b9ab97061267bab',
  '9278bc3df9bce14dd8a7d23d1f57875a55f2455377409b88df84bdf6660291cc'
 ]);
@@ -22,7 +24,7 @@ function install(){
  const nativeBackend=linux?'vulkan':'dx11';
  const available=value=>linux?{...value,renderer:value.renderer==='on12'?'pixi':value.renderer,
   portraits:false}:value.samples===64?{...value,samples:32}:value;
- const requested=available(prefs.read()),running={...requested};
+ const requested=available(prefs.read()),running=effective(requested);
  const html=readFileSync(path.join(root,'index.html'),'utf8');
  page(html,running);
  const url=pathToFileURL(path.join(root,'rk5514.html')).href;
@@ -65,7 +67,7 @@ function install(){
  const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
  const assets=streaming?require('./archives.cjs'):null;
  const sourcePage=typeof require('electron').protocol.handle==='function'?
-  require('./game-source.cjs')(bundle,assets,script):html=>html;
+  require('./game-source.cjs')(bundle,assets,script,running.profile==='battery'):html=>html;
  script=null;
  if(assets)assets.install(check);
  app.whenReady().then(()=>{

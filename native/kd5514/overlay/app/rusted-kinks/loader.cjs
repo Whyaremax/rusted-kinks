@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-// Only called for the two checked KD 5.5.14 bundles. Keep installed JS unchanged.
+// Only called for checked KD 5.5.14 bundles. Keep installed JS unchanged.
 'use strict';
 function plan(source){
+ // A previous KD Hybrid installation may already provide all three hooks.
+ if(source.includes('await RKArchives.files(API)') &&
+    source.includes('RKArchives.directory(file, open)') &&
+    source.includes('RKArchives?.defer(entry)'))return [];
  const edits=[];
  function change(before,after){
   const at=source.indexOf(before);
@@ -16,11 +20,11 @@ function plan(source){
  change(find,find+String.raw`
             const deferred = RKArchives.defer(entry);
             if (deferred) {
-                KDModFiles[(KinkyDungeonRootDirectory + file).replace("\\", "/")] = deferred;
-                const normalized = file.replace("\\", "/");
+                const normalized = file.replaceAll("\\", "/");
+                KDModFiles[KinkyDungeonRootDirectory + normalized] = deferred;
                 if (/^(Data|DisplacementMaps|Models|ModelsBack|TextureAtlas|Music)\//.test(normalized)) {
                     KDModFiles[normalized] = deferred;
-                    KDModFiles[PIXI.utils.path.toAbsolute(file).replace("\\", "/")] = deferred;
+                    KDModFiles[PIXI.utils.path.toAbsolute(normalized)] = deferred;
                 }
                 return;
             }`);
@@ -32,3 +36,23 @@ module.exports=function patch(source){
  return source;
 };
 module.exports.plan=plan;
+
+// Same registration order on stock Pixi and native. KD still selects and
+// evaluates scripts, handles consent and applies its own Mod Compat setting.
+module.exports.compatPlan=function(source){
+ const start='let processMod = async (mod) => {';
+ const order='await mod.fileorder.reduce(';
+ const images=String.raw`KDModFiles[(KinkyDungeonRootDirectory + file).replace("\\", "/")] = `;
+ const edits=[];
+ for(const [before,after] of [
+  [start,'globalThis.RKModCompat?.install();\n    '+start],
+  [order,'await (globalThis.RKModCompat?.order(mod.fileorder) ?? mod.fileorder).reduce('],
+  [images,String.raw`file = file.replaceAll("\\", "/");
+                ${images}`]
+ ]){
+  const at=source.indexOf(before);
+  if(at<0||source.includes(before,at+before.length))return [];
+  edits.push([at,at+before.length,after]);
+ }
+ return edits;
+};

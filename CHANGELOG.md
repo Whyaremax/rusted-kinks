@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7.5 - laptop battery efficiency mode and support with other mods
+
+- added battery saver under performance. 30 fps in game, 10 when idle. keeps your aa settings for when you switch back
+- bundled kd legacy compat and fixed loading mod images, masks and texture atlases on pixi and native
+- added portrait fallbacks for older rika items including magical locking heels
+- windows only this time. linux stays on 0.1.7.3
+
 ## 0.1.6-rc.1 - KD 5.5.14
 
 - Updated for Kinky Dungeon 5.5.14 on Windows x64

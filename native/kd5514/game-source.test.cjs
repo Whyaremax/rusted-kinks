@@ -51,3 +51,26 @@ test('streamed loader refuses missing or repeated anchors',()=>{
  for(const source of ['',original+'\n'+original])
   assert.throws(()=>patchBundle(Buffer.from(source),true),/Unexpected KD loader/);
 });
+
+test('battery initializes the main canvas at 1x and requests low-power WebGL only on that canvas',()=>{
+ const {patchBundle}=require(file);
+ for(const eol of ['\n','\r\n']){
+  const canvas=['let resolution = KDResolutionList[KDGetResolutionIndex()];',
+   'KinkyDungeonSetupCrashHandler();','var PIXIapp = new PIXI.Application({',
+   '    antialias: true,',"    powerPreference: 'high-performance',",
+   '    resolution: resolution,','    width: PIXIWidth,','    height: PIXIHeight,','});'].join(eol);
+  const other="new PIXI.Application({antialias: true, powerPreference: 'high-performance'});";
+  const source=Buffer.from('// Ω'+eol+canvas+eol+other);
+  assert.equal(patchBundle(source,false,false).toString(),source.toString());
+  const contexts=[];
+  const context={KinkyDungeonSetupCrashHandler(){},PIXIWidth:2000,PIXIHeight:1000,
+   PIXI:{Application:class{constructor(args){contexts.push({...args})}}}};
+  vm.runInNewContext(patchBundle(source,false,true).toString(),context);
+  assert.deepEqual(contexts,[
+   {antialias:false,powerPreference:'low-power',resolution:1,width:2000,height:1000},
+   {antialias:true,powerPreference:'high-performance'}
+  ]);
+  for(const changed of [canvas.replace('antialias: true','antialias: custom'),canvas+eol+canvas])
+   assert.equal(patchBundle(Buffer.from(changed),false,true).toString(),changed);
+ }
+});
