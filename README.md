@@ -4,7 +4,7 @@ performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experim
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
-[windows 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.3)
+[windows 0.1.7.4](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.4/Rusted-Kinks-v0.1.7.4-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.4)
 
 ## how to install
 
@@ -36,7 +36,7 @@ if you still see **KD Hybrid** here, those are settings left over from the older
 
 restart kd after changing graphics or performance settings. the `Running` line shows what you're using right now.
 
-### native dx11 in the dev build
+### native dx11 in 0.1.7.4
 
 press **F9** to see fps or click **Frame meter** under Performance. press it again to close it. this one works right away.
 
@@ -56,7 +56,7 @@ since v0.1.7 mod will use folder ish look to seperate out the configs.
 
 **Native DX11** replaces pixi. it loads mod images as it needs them to save memory. there's no extra setting for that. you also get MSAA and an option to smooth out the character layers. its like all rounded unless another mod uses pixi
 
-in the dev build, restart with native on and click **Anti-aliasing**. once you go past the highest MSAA your gpu supports it switches to SSAA. 4x is a 2x2 grid, 9x is 3x3 and so on. click past the last one to turn it off. the limit depends on your profile and available gpu memory. probably dont max it out on battery.
+restart with native on and click **Anti-aliasing**. once you go past the highest MSAA your gpu supports it switches to SSAA. 4x is a 2x2 grid, 9x is 3x3 and so on. click past the last one to turn it off. the limit depends on your profile and available gpu memory. probably dont max it out on battery.
 
 **BC7 textures** is off by default. on native dx11 or vulkan it can save some vram, but the image can get noisy and the first load can take longer. depends on what textures you have. the lossless stuff is already on either way.
 
