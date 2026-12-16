@@ -4,7 +4,7 @@ performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experim
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
-[windows 0.1.7.5](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.5/Rusted-Kinks-v0.1.7.5-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.5)
+[windows 0.1.7.6](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.6/Rusted-Kinks-v0.1.7.6-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.6)
 
 ## how to install
 
@@ -13,6 +13,10 @@ close kd. open the zip and drag the `resources` folder into the folder where `Ki
 on linux drag the `resources` folder into the folder where `kinkydungeon` is and merge it.
 
 updating from an older 0.1.7 build? same thing.
+
+## in 0.1.7.6
+
+fixed the maid gag hiding itself. the straps and hardware were covering the panel they needed to show up lol
 
 ## in 0.1.7.5
 

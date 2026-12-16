@@ -40,7 +40,7 @@ else:
     for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1'):
         files[sources + name] = base / name
 platform = 'Linux' if linux else 'Windows'
-out = base / 'dist' / f'Rusted-Kinks-v0.1.7.5-KD-5.5.14-{platform}-x64.zip'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.6-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 binary = payload['resources/app/' + native]

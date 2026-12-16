@@ -3,6 +3,24 @@
 const assert=require('node:assert/strict'),test=require('node:test');
 const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/models.js'),'utf8');
+test('MaidGag decorations follow the panel and still allow higher covers',()=>{
+ const layers={FrillyPanel:{Name:'FrillyPanel',Layer:'GagFlat',Pri:13,HideWhenOverridden:true}};
+ for(const [name,Pri] of Object.entries({FrillyStraps:16,FrillyHardware:14,FrillyHighlights:14}))
+  layers[name]={Name:name,Layer:'GagFlat',Pri,TieToLayer:'FrillyPanel'};
+ const box={ModelDefs:{MaidGag:{Layers:layers}}};
+ const top=cover=>Math.max(cover,...Object.values(layers).filter(l=>!l.NoOverride).map(l=>l.Pri));
+ assert.equal(top(0),16);
+ vm.runInNewContext(source,box);
+ assert.equal(top(0),13);
+ assert.equal(top(20),20);
+ assert.deepEqual(Object.values(layers).map(l=>l.Pri),[13,16,14,14]);
+ layers.FrillyStraps.NoOverride=false;
+ delete layers.FrillyHardware.NoOverride;
+ layers.FrillyHardware.TieToLayer='Other';
+ vm.runInNewContext(source,box);
+ assert.equal(layers.FrillyStraps.NoOverride,false);
+ assert.equal(layers.FrillyHardware.NoOverride,undefined);
+});
 test('wardrobe recreates a culled model once and preserves live model state',()=>{
  const actor={},models=new Map(),pose={arms:'Crossed'};
  const box={KDCurrentModels:models,KDGeneratePoseArray:()=>({}),

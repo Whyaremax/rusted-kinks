@@ -1,4 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
+// KD 5.5.14: MaidGag's decorations must follow the panel without
+// overriding it. Keep their draw priorities and other items' overrides.
+(()=>{
+ if(typeof ModelDefs==='undefined')return;
+ const layers=ModelDefs.MaidGag?.Layers;
+ const panel=layers?.FrillyPanel;
+ if(panel?.Layer!=='GagFlat'||!panel.HideWhenOverridden)return;
+ for(const name of ['FrillyStraps','FrillyHardware','FrillyHighlights']){
+  const layer=layers[name];
+  if(layer?.TieToLayer===panel.Name&&layer.Layer===panel.Layer&&layer.Pri>panel.Pri&&layer.NoOverride==null)
+   layer.NoOverride=true;
+ }
+})();
+
 // Change Outfit can run after KD has culled the player on an idle menu.
 // Recreate only the model record DrawCharacter would build. Let KDUpdateChar
 // populate poses and models normally, without restoring or saving an outfit.
