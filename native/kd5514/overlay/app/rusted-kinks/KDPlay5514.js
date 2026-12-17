@@ -15,12 +15,25 @@
   }
   if (fingerprint(render) !== 3547308286 || fingerprint(clear) !== 2424522057) return;
   const saved = new WeakMap();
+  // Living Model rebuilds the vertex grid after KD draws it. A cropped
+  // texture must never stretch over that grid's full portrait coordinates.
+  const animated=()=>!!globalThis.KDLivingModel?.config?.on;
+  const flat=mesh=>mesh?.geometry?.segWidth===2&&mesh.geometry.segHeight===2;
+  let wasAnimated=false;
   let scratch, disabled=false,lastCopy=0,releasedAt=-Infinity;
   const stats = {copies:0, hits:0, released:0, restores:0, errors:0, bytes:0, full:0, sourceDisposals:0, sourceBytes:0,trimmed:0};
   globalThis.KDPlayStats = () => ({...stats, disabled, scratch: scratch?.baseTexture?.realWidth * scratch?.baseTexture?.realHeight * 4 || 0});
   // Scratch is never displayed. Release this one large temporary surface
   // between outfit changes, with a cooldown for repeated edits.
   PIXIapp.ticker.add(()=>{
+    if(animated()!==wasAnimated){
+      wasAnimated=animated();
+      const mc=KDCurrentModels.get(KinkyDungeonPlayer);
+      if(mc?.Containers.has(KDMAINPORTRAITID)){
+        mc.Update.delete(KDMAINPORTRAITID);
+        mc.Refresh.add(KDMAINPORTRAITID);
+      }
+    }
     if(!scratch)return;
     const now=performance.now();
     if(now-lastCopy<10000||now-releasedAt<45000||r.renderTexture.current===scratch||r.gl.isContextLost())return;
@@ -35,7 +48,7 @@
       mesh.autoResize=true;
       mesh.texture=s.rt;
       const pos=mesh.geometry.getBuffer('aVertexPosition');
-      pos.data.set(s.matrix);
+      if(pos.data.length===s.matrix.length)pos.data.set(s.matrix);
       pos.update();
     }
     saved.delete(s.rt);
@@ -63,7 +76,7 @@
       if(id===KDMAINPORTRAITID && mc.Character===KinkyDungeonPlayer){
         for(const s of container.Submeshes.values()){
           const info=saved.get(s.rt);
-          if(info && info.bound!==s.mesh && !info.texture.destroyed && s.matrix?.length===8
+          if(info && info.bound!==s.mesh && !info.texture.destroyed && s.matrix?.length===8 && flat(s.mesh) && !animated()
              && s.mesh && !s.mesh.destroyed && s.mesh.texture===s.rt)bind(s,info);
         }
       }
@@ -175,10 +188,10 @@
     if(!container)return render.apply(this,arguments);
     const enabled=!disabled && id===KDMAINPORTRAITID && mc.Character===KinkyDungeonPlayer
         && !KDSubmeshEditor && !KDToggles.ModelMultisample && r===PIXIapp.renderer
-        && !r.gl.isContextLost() && !globalThis.KDPlayDisable;
+        && !r.gl.isContextLost() && !globalThis.KDPlayDisable && !animated();
     for(const [name,s] of container.Submeshes){
       const info=saved.get(s.rt);
-      if(!enabled || disabled || s.matrix?.length!==8 || !s.mesh || s.mesh.destroyed || s.container?.destroyed
+      if(!enabled || disabled || s.matrix?.length!==8 || !flat(s.mesh) || s.mesh.destroyed || s.container?.destroyed
         || KDSubmeshEditorBuffers.has(name) || !(s.mesh instanceof PIXI.SimplePlane)
         || (s.mesh.texture!==s.rt && s.mesh.texture!==info?.texture)){
         if(info)discard(s);

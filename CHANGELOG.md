@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7.7
+
+fixed stale clothing layers and the black player placeholder during portrait updates. improved native support for mod textures, masks and animated meshes.
+
+new option under performance called Aggresive turn optimization. pauses distant enemies and effects outside your view plus one tile on each side. party members still follow you. off by default because some mods need offscreen updates.
+
 ## 0.1.7.5 - laptop battery efficiency mode and support with other mods
 
 - added battery saver under performance. 30 fps in game, 10 when idle. keeps your aa settings for when you switch back

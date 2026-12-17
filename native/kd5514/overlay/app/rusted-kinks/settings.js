@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// The shell reads this preference before creating a renderer. Changes apply on the next launch.
+// Graphics preferences apply at launch. The turn area can change between turns.
 (()=>{
  'use strict';
  const api=window.rustedGraphics;
  const active={...api.running},settings={...api.requested};
  const tab='RustedKinksGraphics';
+ const turnHelp="Only update game inside your view, helps with each turn's delay. Maybe break some mods in the process.".split('. ');
+ let turnsApplied=false;
  const vulkan=api.nativeBackend==='vulkan';
  const renderers=vulkan?{pixi:'PixiJS',native:'Native Vulkan'}:
   {pixi:'PixiJS / DX11',native:'Native DX11',on12:'PixiJS / 11 on 12'};
@@ -45,6 +47,7 @@
   if(api.requested.renderer==='native'&&active.renderer==='pixi'&&enabled())
    return (vulkan?'Vulkan':'DX11')+' unavailable. Using PixiJS.';
   if(pending())return 'Saved. Restart KD to apply.';
+  if(turnsApplied)return 'Saved. Applies on your next turn.';
   if(active.renderer==='native'&&active.bc7&&!caps?.bc7)return 'BC7 unavailable on this device';
   if(caps&&(limited||
      !vulkan&&msaa()&&active.portraits&&!caps.portraitAA))return 'AA limited by device';
@@ -64,7 +67,17 @@
      next.samples=legal[legal.length-1]||1;
     }
     saving=true;failed=false;
-    api.save(next).then(saved=>Object.assign(settings,saved),()=>{failed=true}).finally(()=>{saving=false});
+    api.save(next).then(saved=>{
+     Object.assign(settings,saved);
+     turnsApplied=false;
+     if(key==='aggressiveTurns'&&typeof window.RKTurnView?.setEnabled==='function'){
+      const value=saved.aggressiveTurns;
+      if(window.RKTurnView.setEnabled(value)===value){
+       initial.aggressiveTurns=value;
+       turnsApplied=true;
+      }
+     }
+    },()=>{failed=true}).finally(()=>{saving=false});
     return true;
    }};
  }
@@ -81,7 +94,8 @@
   ()=>!enabled()||(!settings.bc7&&unsupported())));
  const performanceRows=[
   button('profile','Profile',Object.keys(profiles),v=>profiles[v]),
-  button('turns','Turn optimizations',[true,false],v=>v?'On':'Off')
+  button('turns','Turn optimizations',[true,false],v=>v?'On':'Off'),
+  button('aggressiveTurns','Aggresive turn optimization',[false,true],v=>v?'On':'Off')
  ];
  if(!vulkan)performanceRows.push(button('leanUI','Low memory UI',[true,false],
   v=>enabled()?(v?'On':'Off'):'Native only',()=>!enabled()));
@@ -150,23 +164,27 @@
    help(0,battery()?'2000 x 1000 canvas with AA off':settings.profile==='desktop'?
     (enabled()?'4000 x 2000 game canvas':'Uses your game resolution'):'2000 x 1000 game canvas');
    help(1,'Reduces work between turns');
-   if(!vulkan)help(2,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
+   DrawTextFitKD(turnHelp[0]+'.',1620,366,650,KDBaseWhite,undefined,23);
+   DrawTextFitKD(turnHelp[1],1620,398,650,accent,undefined,23);
+   if(!vulkan)help(3,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
    const rate=rates[settings.profile];
    if(!vulkan){
-    help(3,battery()?'10 FPS when idle or in background':rate?'Up to 30 idle, 10-15 in background':
+    help(4,battery()?'10 FPS when idle or in background':rate?'Up to 30 idle, 10-15 in background':
      'Display uses your screen refresh rate');
-    help(4,'Reduces work in inventory and pause');
-    help(5,window.KDNative?.meter?'F9 toggles live DX11 stats':'Start in Native DX11 to use F9');
+    help(5,'Reduces work in inventory and pause');
+    help(6,window.KDNative?.meter?'F9 toggles live DX11 stats':'Start in Native DX11 to use F9');
    }else if(rate){
-    const row=2;
+    const row=3;
     DrawTextFitKD('Frame limits',1085,222+80*row,370,KDBaseWhite,undefined,27);
     help(row,'Up to '+rate[0]+' FPS in play, '+rate[1]+' when idle');
     DrawTextFitKD('Background limits',1085,302+80*row,370,KDBaseWhite,undefined,27);
     help(row+1,battery()?'Up to 10 FPS in background':'15 FPS unfocused, 10 when hidden');
-   }else help(2,'Laptop and Battery saver limit idle FPS');
+   }else help(3,'Laptop and Battery saver limit idle FPS');
   }
-  DrawTextFitKD('Running  '+current(),1140,702,500,KDBaseWhite,undefined,26);
-  DrawTextFitKD(status(),1140,782,500,KDBaseWhite,undefined,27);
+  // Seven performance rows use the first column through y=734 on Windows.
+  const compact=selected==='Performance'&&performanceRows.length===7;
+  DrawTextFitKD('Running  '+current(),1140,compact?763:702,500,KDBaseWhite,undefined,26);
+  DrawTextFitKD(status(),1140,compact?800:782,500,KDBaseWhite,undefined,27);
   help(7,'F8 resets graphics');
  }
  function labels(){

@@ -20,7 +20,8 @@ function game(){
   fetch:async url=>({json:async()=>({meta:{image:url.split(':')[1]+'.png'},frames:{layer:{}}})}),
   PIXI:{
    Assets:{cache:new Map(),resolver:{},load(x){calls.push(x);return Promise.resolve('stock')}},
-   Texture:{async fromURL(url){loaded.push(url);return {baseTexture:{valid:true,url}}},
+   Texture:{from(src,opts){return [src,opts]},
+    async fromURL(url){loaded.push(url);return {baseTexture:{valid:true,url}}},
     addToCache(t,name){masks.set(name,t)}},
    Spritesheet:class {
     constructor(base,data){this.baseTexture=base;this.data=data}
@@ -85,6 +86,29 @@ test('mixed assets use game paths, ZIP URL descriptors, aliases and stock parser
  await assets.load(custom);
  assert.deepEqual(calls,['stock.png',custom]);
  assert.equal(ctx.KDLoadingDone,ctx.KDLoadingMax);
+});
+test('ordinary Texture calls and Assets aliases find ZIP images and respect the texture cache',async()=>{
+ const {ctx,assets,files,loaded}=game(),{Texture}=ctx.PIXI;
+ files['Game/Items/mod.png']='blob:sprite';
+ assets.resolver={hasKey:s=>s==='icon',resolve:()=>({src:'Items/mod.png'})};
+ const options={resolution:2},canvas={width:16};
+ assert.deepEqual(Texture.from('Items\\mod.png',options),['blob:sprite',options]);
+ assert.equal(Texture.from(canvas)[0],canvas);
+ assert.equal(Texture.from('loose.png')[0],'loose.png');
+ await Texture.fromURL('icon');
+ await assets.load('icon');
+ assert.deepEqual(loaded,['blob:sprite','blob:sprite']);
+ ctx.PIXI.utils={TextureCache:{icon:{baseTexture:{}}}};
+ assert.equal(Texture.from('icon')[0],'icon');
+ ctx.PIXI.utils.TextureCache.icon.destroyed=true;
+ assert.equal(Texture.from('icon')[0],'blob:sprite');
+ assert.equal(await assets.load({src:['img.svg','img.png']}),'stock');
+ const legacy='file:///game/__rk_assets__/test/42.png';
+ files['Game/Items/stream.png']=legacy;
+ assets.resolver={hasKey:()=>true,resolve:()=>({src:legacy})};
+ assert.equal(Texture.from('Items/stream.png')[0],legacy);
+ assert.equal(Texture.from('mod-alias')[0],legacy);
+ assert.equal((await assets.load('mod-alias')).baseTexture.url,legacy);
 });
 test('arbitrary ZIP sheets retry after a missing image and parse once on concurrent requests',async()=>{
  const {ctx,assets,files,loaded}=game();

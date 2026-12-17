@@ -21,6 +21,7 @@ function runtime(mode='laptop',idleFrames=false){
     finally{drawingTarget=false}
    },
    reset(v){pos=0;reserve(v.length);stream.set(v);pos=v.length},
+   offscreen:()=>Array.from(stream.subarray(0,pos)),
    encode:()=>Array.from(new Float32Array(encode().buffer)),
    board(renderer){boardCache(0,renderer);return pos},
    stage(renderer){stageCache(0,renderer);return Array.from(stream.subarray(0,pos))},
@@ -43,6 +44,48 @@ function runtime(mode='laptop',idleFrames=false){
  };`+source.slice(end),box);
  return {...box.window.PIXI,lab:box.window.lab,stats:box.window.KDNative,box};
 }
+test('a mod can warp a four-corner plane, rebuild the grid and edit UVs after cropping',()=>{
+ const {lab,RenderTexture,SimplePlane,stats}=runtime();
+ const t=RenderTexture.create({width:100,height:100}),plane=new SimplePlane(t,2,2),g=plane.geometry;
+ t.baseTexture.sent=true;stats.forceFull=true;
+ const frame=()=>lab.frame({},plane).words;
+ const verts=g.getBuffer('aVertexPosition');
+ verts.data[0]=13;verts.update();
+ assert.equal(frame()[7+6],13);
+ g.segWidth=20;g.segHeight=28;g.build();
+ assert.equal(verts.data.length,20*28*2);
+ t.baseTexture.planeCrop=[.2,.2,.4,.4];
+ assert.equal((frame().length-7)/34,5*6);
+ const uv=g.getBuffer('aTextureCoord');
+ uv.data[0]=.25;uv.update();
+ const full=frame();
+ assert.equal((full.length-7)/34,19*27);
+ assert.equal(full[7+14],.25);
+});
+test('a filtered clothing group renders sorted children and applies the mask once to the group',()=>{
+ const {box,lab,Sprite,Texture,Container,RenderTexture,Matrix}=runtime();
+ box.performance=performance;
+ const renderer=new lab.Renderer({},{width:2000,height:1000,resolution:1});
+ const rt=RenderTexture.create({width:128,height:128}),g=new Container();
+ const t=Texture.from({width:64,height:64});
+ const front=new Sprite(t),back=new Sprite(t),mask=new Sprite(t);
+ class EraseFilter{constructor(){this.maskSprite=mask}}
+ g.sortableChildren=true;front.zIndex=10;front.tint=0xff0000;back.tint=0x00ff00;
+ mask.renderable=false;g.addChild(front,back,mask);g.filters=[new EraseFilter()];
+ g.position.set(2,3);back.position.set(7,9);
+ assert.equal(back.toGlobal({x:1,y:2}).x,10);
+ assert.equal(back.toLocal({x:10,y:11}).y,-1);
+ renderer.render(g,{renderTexture:rt,transform:new Matrix().translate(4,5)});
+ const v=Array.from(lab.offscreen()),second=7+68;
+ assert.equal(v.length,second+7+18+34);
+ assert.deepEqual(v.slice(0,2),[3,renderer.groupTarget.baseTexture.id]);
+ assert.deepEqual(v.slice(7+6,7+8),[13,17]);
+ assert.deepEqual(v.slice(7+18,7+21),[0,1,0]);
+ assert.deepEqual(v.slice(41+18,41+21),[1,0,0]);
+ assert.deepEqual(v.slice(second,second+2),[3,rt.baseTexture.id]);
+ assert.deepEqual(v.slice(second+7,second+9),[7,t.baseTexture.id]);
+ assert.deepEqual(v.slice(-34,-32),[4,renderer.groupTarget.baseTexture.id]);
+});
 test('native assets resolve descriptor aliases, arrays, progress and reloading',async()=>{
  const {box,Assets}=runtime();
  let reads=0;

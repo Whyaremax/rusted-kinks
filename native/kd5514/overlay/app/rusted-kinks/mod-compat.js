@@ -106,7 +106,7 @@
   const clean = path => path.replaceAll('\\', '/').replace(/^\.\//, '').split(/[?#]/,1)[0];
   function lookup(path) {
     if (typeof path !== 'string') return;
-    if (/^(?:blob|rkasset):/.test(path)) {
+    if (/^(?:blob|rkasset):/.test(path) || path.includes('/__rk_assets__/')) {
       if (!known.has(path)) {
         for (const [key,value] of Object.entries(KDModFiles))
           if (key.startsWith(KinkyDungeonRootDirectory) && value) known.set(value,key);
@@ -122,6 +122,28 @@
   }
   function remember(name,value) {
     if (name && (!assets.cache.has(name) || assets.cache.get(name) !== value)) assets.cache.set(name,value);
+  }
+  function registered(name) {
+    // KD registers both a mod path and a resolved URL. Always use the same
+    // cache key, even with older file-based archive streams on native DX11.
+    return lookup(name) || (assets.resolver?.hasKey?.(name) && lookup(assets.resolver.resolve(name)?.src));
+  }
+  // Texture.from, Sprite.from and Texture.fromURL are also public entry
+  // points. Resolve registered ZIP images before the native image loader
+  // treats a mod-relative path as a loose file next to index.html.
+  function textureSource(name) {
+    if (typeof name !== 'string' || /^(?:blob|rkasset|data):/.test(name) || name.includes('/__rk_assets__/')) return name;
+    const cached = PIXI.utils?.TextureCache?.[name];
+    if (cached?.baseTexture && !cached.destroyed && !cached.baseTexture.destroyed) return name;
+    const key = registered(name);
+    return key && images.test(key) ? KDModFiles[key] : name;
+  }
+  for (const method of ['from','fromURL']) {
+    const original = PIXI.Texture[method];
+    if (typeof original !== 'function') continue;
+    PIXI.Texture[method] = function(source, ...args) {
+      return original.call(this,textureSource(source),...args);
+    };
   }
   function track(url, work) {
     if (pending.has(url)) return pending.get(url);
@@ -172,7 +194,8 @@
     const parser = request?.loadParser;
     if (parser && !['modAtlasLoader','modTextureLoader','loadTextures'].includes(parser)) return;
     const src = typeof request === 'string' ? request : request?.src;
-    const key = lookup(src);
+    if (typeof src !== 'string') return;
+    const key = registered(src);
     if (!key || !(images.test(key) || parser === 'modAtlasLoader' || /(?:^|\/)TextureAtlas\/.+\.json$/i.test(key))) return;
     return {src,key,url:KDModFiles[key]};
   }

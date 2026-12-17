@@ -41,6 +41,65 @@ test('wardrobe recreates a culled model once and preserves live model state',()=
  assert.notEqual(next,first);assert.equal(next.Containers.size,0);
  assert.equal(next.Poses,pose);assert.equal(models.size,1);
 });
+function layerTest(){
+ const root={},actor={};
+ class Plane{
+  constructor(texture,segWidth,segHeight){
+   const data=new Float32Array(segWidth*segHeight*2);
+   this.texture=texture;this.visible=true;
+   this.geometry={segWidth,segHeight,getBuffer:()=>({data,update(){}})};
+  }
+ }
+ Object.assign(root,{scale:{x:-1},addChild(p){p.parent=root;this.last=p}});
+ const box={KinkyDungeonPlayer:actor,PIXI:{SimplePlane:Plane},DrawCharacter(){}};
+ vm.runInNewContext(source,box);
+ const rt={valid:true},mesh=new Plane(rt,2,2);
+ root.addChild(mesh);mesh.zIndex=11;
+ const cc={pivot:{x:0,y:0},scale:{x:1,y:1}};
+ const sub={mesh,container:cc,rt,hash:1};
+ const sprite=()=>({parent:cc,visible:true,zIndex:1,anchor:{x:0,y:0},scale:{x:1,y:1},
+  texture:{valid:true,frame:{x:0,y:0,width:8,height:8},baseTexture:{revision:1}}});
+ const a=sprite(),b=sprite();
+ const c={Mesh:root,Submeshes:new Map([['legs',sub]]),SpriteGroups:new Map([['legs',cc]]),
+  SpriteList:new Map([['a',a],['b',b]]),SpritesDrawn:new Map([['a',true],['b',true]])};
+ const {check,commit,hold}=box.RKModelFrames;
+ function finish(){
+  check(c,'Mod',true);sub.lhash=sub.hash;commit(c);
+ }
+ finish();
+ return {c,a,b,sub,root,actor,check,hold,finish,sprite,mesh};
+}
+test('same KD hash invalidates on submitted order, priority, texture and mask changes',()=>{
+ const {c,a,b,sub,check,finish,sprite}=layerTest();
+ const clean=()=>assert.equal(check(c,'',false),'');
+ const changed=()=>{
+  assert.equal(check(c,'',false),'Mod');assert.equal(sub.lhash,undefined);
+  finish();clean();
+ };
+ clean();a.zIndex=-3.1;changed();b.zIndex=-3.1;changed();
+ c.SpritesDrawn.delete('a');c.SpritesDrawn.set('a',true);changed();
+ a.texture.frame.x++;changed();a.texture.baseTexture.revision++;changed();
+ a.anchor.x=NaN;changed();
+ const m=sprite();m.path='same';sub.container.filters=[{maskSprite:m}];changed();
+ m.texture=sprite().texture;changed();
+ m.texture.baseTexture.revision++;changed();
+ a.texture.rkLoading=true;assert.equal(check(c,'',false),'Load');
+ a.texture.rkLoading=false;a.texture.valid=false;changed();
+});
+test('pending player draw reuses only a previously completed mesh and its own plane pixels',()=>{
+ const {c,hold,root,actor,mesh,sub}=layerTest();
+ const cold={Mesh:{visible:true}};
+ assert.equal(hold(cold,actor),true);assert.equal(cold.Mesh.visible,false);
+ assert.equal(hold({Mesh:{}},{}),false);
+ mesh.destroyed=true;mesh.parent=null;root.scale.x=1;
+ const partial=sub.mesh={visible:true,parent:root};
+ assert(hold(c,actor));assert.equal(partial.visible,false);
+ assert.equal(root.last.texture,mesh.texture);assert.equal(root.last.zIndex,11);
+ assert.equal(root.scale.x,-1);assert.equal(root.visible,true);
+ const held=root.last;
+ assert(hold(c,actor));assert.equal(root.last,held);
+});
+
 function setup(){
  let time=0,calls=0;
  const id='spr_45',actor={};

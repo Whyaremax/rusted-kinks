@@ -52,6 +52,18 @@ function character(s){
  // a temporary pair for each sprite.
  return s.replace('for (let entry of Container.SpriteList) {\n            oldSpriteList.set(entry[0], entry[1]);\n        }',
    'Container.SpriteList.forEach((sprite,key)=>{\n            oldSpriteList.set(key,sprite);\n        });')
+  // Keep the game's draw functions and mod hooks intact. A refresh can
+  // replace every child plane before KD discovers a pending texture.
+  .replace('for (let sub of OldMesh.children)', 'for (let sub of OldMesh.children.slice())')
+  .replace('let modified = ret == "Mod";',
+   'const rkFrames=globalThis.RKModelFrames; if(rkFrames)ret=rkFrames.check(Container,ret,created); let modified = ret == "Mod";')
+  .replace('if (Container.loadTimeIndex > 1 || created) {',
+   'const rkHeld=rkFrames?.hold(Container,C); if (!rkHeld && (Container.loadTimeIndex > 1 || created)) {')
+  .replace('if (Container.loadTimeIndex > 1) {',
+   'if (rkHeld) { PIXI.BaseTexture.defaultOptions.scaleMode=oldBlend; } else if (Container.loadTimeIndex > 1) {')
+  .replace('if (modified && !created) {','if (modified && !created) { rkFrames?.hold(Container,C);')
+  .replace('RenderModelContainer(MC, C, containerID);',
+   'RenderModelContainer(MC, C, containerID); rkFrames?.commit(Container);')
   .replace('if (StruggleAnimation) {',
    'if (StruggleAnimation) { const rkPoses=MC.Poses, rkIdle=!KDSubmeshEditor&&rkPoses&&ModelGetMaxMeshWarp===rkWarpBase&&KDSubmeshEditorApply===rkEditBase&&!Object.keys(rkPoses).some(p=>MeshWarps[p]);')
   .replace('let MaxWarp = ModelGetMaxMeshWarp(', 'let MaxWarp = rkIdle&&MC.Poses===rkPoses ? "" : ModelGetMaxMeshWarp(')
@@ -112,11 +124,16 @@ function primitive(s){
 }
 
 const changes=[
+ ...require('./turn-view.js').changes,
  ['DrawTextVisKD','f226f22d96504261',primitive],
  ['FillRectKD','9f4302067b837e3e',primitive],
  ['DrawRectKD','363c851c2af6d288',primitive],
  ['FillCircleBarKD','06ae600fce6814f6',primitive],
  ['DrawCharacter','16aaebd012293682',character],
+ // A loose mod mask can still be decoding when a forced RT is requested.
+ // Let KDDrawRT use the source sprite so the normal load retry can see it.
+ ['KDGetOrMakeRenderTexture','b184a37405c06de7',s=>s.replace('if (!baseTex)',
+  'if (!baseTex || baseTex.rkLoading || (!baseTex.valid && baseTex.baseTexture?.resource?.source?.complete===false))')],
  ['ModelDrawLayer','2d5a4a0ee6a35833',layerVisibility],
  ['KDDraw','ab634df03270d7c1',s=>s.replace(
   'for (let [k, v] of Object.entries(options)) {',

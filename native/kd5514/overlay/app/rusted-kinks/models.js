@@ -28,6 +28,127 @@
  };
 })();
 
+// Called only from the fingerprint-checked DrawCharacter edit. Keep KD's
+// pose, priority, stack, override and tie calculations as the sole ordering
+// rules. Its additive submesh hash omits zIndex and is insensitive to order.
+(()=>{
+ 'use strict';
+ if(globalThis.RKModelFrames||typeof DrawCharacter!=='function')return;
+ const frames=new WeakMap(),keys=new WeakMap(),pending=new WeakMap();
+ const stats={held:0,cold:0,invalidated:0};
+ const identities=new WeakMap();
+ let next=1;
+ function identity(o){
+  if(!o)return 0;
+  if(!identities.has(o))identities.set(o,next++);
+  return identities.get(o);
+ }
+ function texture(out,t){
+  const f=t?.frame,b=t?.baseTexture;
+  out.push(identity(t),t?.valid,b?.revision??b?.dirtyId,f?.x,f?.y,f?.width,f?.height,t?.rotate);
+ }
+ function filters(out,list){
+  for(const f of list||[]){
+   if(!f||f.enabled===false)continue;
+   const m=f.maskSprite;
+   if(m){
+    out.push(f.constructor.name,m.path,m.x,m.y,m.rotation,m.scale.x,m.scale.y,
+     m.anchor.x,m.anchor.y,f.scale?.x,f.scale?.y);
+    texture(out,m.texture);
+   }
+   else out.push(identity(f),f.alpha,f.red,f.green,f.blue,f.brightness,f.contrast,f.gamma,f.saturation,f.uniforms?.uHue);
+  }
+ }
+ function same(a,b){
+  if(!a||a.length!==b.length)return false;
+  // Missing optional sprites can have a NaN normalized anchor at width 0.
+  for(let i=0;i<b.length;i++)if(!Object.is(a[i],b[i]))return false;
+  return true;
+ }
+ function check(c,result,created){
+  pending.delete(c);
+  if(result==='Load')return result;
+  // A loose mod image can be asynchronous even after KD's atlas queue
+  // has emptied. A failed or absent optional frame must not stall a pose.
+  for(const id of c.SpritesDrawn.keys()){
+   const t=c.SpriteList.get(id)?.texture;
+   if(t?.rkLoading||t&&!t.valid&&t.baseTexture?.resource?.source?.complete===false)return 'Load';
+  }
+  if(result==='Mod'&&!created)return result;
+  const groups=new Map(),changes=[];
+  for(const [name,cc] of c.SpriteGroups){
+   const s=c.Submeshes.get(name);
+   if(!s||s.container!==cc)continue;
+   const values=[cc.x,cc.y,cc.pivot.x,cc.pivot.y,cc.rotation,cc.scale.x,cc.scale.y];
+   filters(values,cc.filters);
+   groups.set(cc,values);changes.push([s,values]);
+  }
+  // SpritesDrawn preserves KD's submission order, including equal priorities.
+  // The children array may already have been sorted on a previous frame.
+  for(const id of c.SpritesDrawn.keys()){
+   const p=c.SpriteList.get(id),v=groups.get(p?.parent);
+   if(!v||p.renderable===false)continue;
+   v.push(id,p.zIndex,p.visible,p.x,p.y,p.rotation,p.scale.x,p.scale.y,p.anchor.x,p.anchor.y,
+    p.alpha,p.tint,p.blendMode);
+   texture(v,p.texture);
+   filters(v,p.filters);
+  }
+  for(const [s,v] of changes){
+   if(s.hash!==s.lhash||!same(keys.get(s.rt),v)){
+    if(s.hash===s.lhash)stats.invalidated++;
+    s.lhash=undefined;
+    result='Mod';
+   }
+  }
+  if(created)pending.set(c,changes);
+  return result;
+ }
+ function commit(c){
+  for(const [s,v] of pending.get(c)||[])if(s.lhash===s.hash)keys.set(s.rt,v);
+  pending.delete(c);
+  // Keep references to the already displayed pixels only. KD reuses the
+  // same root mesh and render targets on refresh, even in cropped Pixi mode.
+  const planes=[];
+  for(const [name,cc] of c.SpriteGroups){
+   const s=c.Submeshes.get(name),p=s?.mesh;
+   if(s?.container!==cc||!p?.geometry||p.parent!==c.Mesh||!p.visible)continue;
+   const g=p.geometry,vertices=g.getBuffer('aVertexPosition').data;
+   planes.push({p,texture:p.texture,z:p.zIndex,vertices,
+    cols:g.segWidth||p.n||Math.sqrt(vertices.length/2),rows:g.segHeight||p.m||Math.sqrt(vertices.length/2)});
+  }
+  frames.set(c.Mesh,{planes,flip:c.Mesh.scale.x});
+ }
+ function hold(c,actor){
+  const root=c.Mesh,last=frames.get(root);
+  if(!last){
+   // Do not expose pooled pixels from a different character. Leave an
+   // unknown NPC's map marker in place until its first completed draw.
+   if(actor!==KinkyDungeonPlayer)return false;
+   root.visible=false;stats.cold++;return true;
+  }
+  for(const s of c.Submeshes.values())if(s.mesh?.parent===root)s.mesh.visible=false;
+  for(const item of last.planes){
+   if(!item.texture?.valid)continue;
+   let p=item.p;
+   if(p.destroyed||p.parent!==root||p.texture!==item.texture){
+    p=new PIXI.SimplePlane(item.texture,item.cols,item.rows);
+    const buffer=p.geometry.getBuffer('aVertexPosition');
+    if(buffer.data.length===item.vertices.length){
+     buffer.data.set(item.vertices);buffer.update();
+    }
+    p.zIndex=item.z;
+    root.addChild(p);
+    item.p=p;
+   }
+   p.visible=true;
+  }
+  root.visible=true;root.scale.x=last.flip;stats.held++;
+  return true;
+ }
+ globalThis.RKModelFrames={check,commit,hold};
+ globalThis.RKLayerStats=()=>({...stats});
+})();
+
 // KD 5.5.14. Reuse a finished NPC sprite while identical clothing and pose
 // data are being supplied to the stock model renderer, even between turns.
 (()=>{

@@ -19,10 +19,15 @@ test('keep third-party integrations, load one graphics backend and gate turns',(
   assert.equal(s.split('rusted-kinks/models.js').length,2);
   assert(s.indexOf('out/main.js')<s.indexOf('rusted-kinks/models.js'));
   assert.equal(s.split('kd5514-turns.js').length,2);
+  assert.equal(s.split('rusted-kinks/turn-view.js').length,2);
+  assert(s.indexOf('kd5514-turns.js')<s.indexOf('rusted-kinks/turn-view.js'));
+  assert(s.indexOf('rusted-kinks/turn-view.js')<s.indexOf('rusted-kinks/settings.js'));
   assert(s.includes('other-mod.js')&&s.includes('kd-hybrid-bootstrap.js'));
   assert(s.indexOf('out/main.js')<s.indexOf('rusted-kinks/settings.js'));
  }
- assert(!page(html,{...defaults,turns:false}).includes('kd5514-turns.js'));
+ const basic=page(html,{...defaults,turns:false});
+ assert(!basic.includes('kd5514-turns.js'));
+ assert(basic.includes('rusted-kinks/turn-view.js'));
  assert.throws(()=>page('<html></html>',defaults));
 });
 test('preferences are isolated and reject unexpected option values',t=>{
@@ -33,6 +38,13 @@ test('preferences are isolated and reject unexpected option values',t=>{
  const chosen={...defaults,renderer:'native',profile:'laptop',samples:4};
  p.save({...chosen,unknown:true});
  assert.deepEqual(preferences(dir).read(),chosen);
+ const {aggressiveTurns,...old}=chosen;
+ assert.equal(aggressiveTurns,false);
+ assert.deepEqual(validate(old),chosen);
+ assert.throws(()=>validate({...old,aggressiveTurns:1}));
+ p.save({...old,turns:false,aggressiveTurns:true});
+ assert.deepEqual(preferences(dir).read(),{...old,turns:false,aggressiveTurns:true});
+ p.save(chosen);
  assert.throws(()=>p.save({...chosen,profile:'invalid'}));
  assert.throws(()=>validate({...chosen,samples:'4'}));
  assert.deepEqual(p.read(),chosen);
@@ -58,6 +70,46 @@ function menu(running=defaults,extra={}){
  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/settings.js'),'utf8'),box);
  box.draw();return box;
 }
+test('Aggresive turn optimization applies after saving with ordinary optimizations off or on',async()=>{
+ for(const nativeBackend of ['vulkan','dx11'])for(const turns of [false,true]){
+  const m=menu({...defaults,turns},{nativeBackend}),seen=[];
+  m.window.RKTurnView={setEnabled(value){seen.push(value);return value}};
+  m.select('Performance');
+  const row=m.row('aggressiveTurns');
+  assert.equal(m.rows[2],row);
+  assert.equal(row.name,'Aggresive turn optimization  Off');
+  assert(!row.block());
+  assert(m.notes.join(' ').includes("Only update game inside your view, helps with each turn's delay. Maybe break some mods in the process."));
+  let saved;
+  m.window.rustedGraphics.save=x=>new Promise(resolve=>{saved=()=>resolve(x)});
+  row.click();assert(row.block());assert.deepEqual(seen,[]);
+  saved();await new Promise(setImmediate);m.draw();
+  assert.deepEqual(seen,[true]);assert.equal(row.name,'Aggresive turn optimization  On');
+  assert(m.notes.includes('Saved. Applies on your next turn.'));
+  assert(!m.notes.some(note=>note.includes('Restart')));
+  m.window.rustedGraphics.save=async x=>(m.saved=x);
+  await m.click('turns');assert.equal(m.saved.turns,!turns);
+  assert.equal(m.saved.aggressiveTurns,true);
+  await m.click('aggressiveTurns');
+  assert.equal(m.saved.turns,!turns);assert.equal(m.saved.aggressiveTurns,false);
+  assert.deepEqual(seen,[true,false]);assert(m.notes.includes('Saved. Restart KD to apply.'));
+ }
+});
+test('unsaved turn changes never reach the active game and a missing hook requests a restart',async()=>{
+ const m=menu();
+ m.select('Performance');
+ const save=m.window.rustedGraphics.save;
+ const seen=[];
+ m.window.RKTurnView={setEnabled(value){seen.push(value);return value}};
+ m.window.rustedGraphics.save=async()=>{throw Error('disk error')};
+ await m.click('aggressiveTurns');
+ assert.deepEqual(seen,[]);assert(m.notes.includes('Could not save. Try again.'));
+ assert.match(m.row('aggressiveTurns').name,/Off$/);
+ delete m.window.RKTurnView;
+ m.window.rustedGraphics.save=save;
+ await m.click('aggressiveTurns');assert.equal(m.saved.aggressiveTurns,true);
+ assert(m.notes.includes('Saved. Restart KD to apply.'));
+});
 test('graphics and performance folders preserve independent preferences and gate portrait AA',async()=>{
  const m=menu(defaults,{info:{msaaMask:15,maxSide:16384,aaBytes:2**30,samples:2}});
  assert(!m.buttons.has('RKFolder_KDHybrid'));

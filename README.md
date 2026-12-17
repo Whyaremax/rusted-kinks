@@ -4,7 +4,7 @@ performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experim
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
-[windows 0.1.7.6](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.6/Rusted-Kinks-v0.1.7.6-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.6)
+[windows 0.1.7.7](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.7/Rusted-Kinks-v0.1.7.7-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.7)
 
 ## how to install
 
@@ -13,6 +13,12 @@ close kd. open the zip and drag the `resources` folder into the folder where `Ki
 on linux drag the `resources` folder into the folder where `kinkydungeon` is and merge it.
 
 updating from an older 0.1.7 build? same thing.
+
+## in 0.1.7.7
+
+fixed stale clothing layers and the black player placeholder during portrait updates. improved native support for mod textures, masks and animated meshes.
+
+new option under performance called Aggresive turn optimization. pauses distant enemies and effects outside your view plus one tile on each side. party members still follow you. off by default because some mods need offscreen updates.
 
 ## in 0.1.7.6
 
