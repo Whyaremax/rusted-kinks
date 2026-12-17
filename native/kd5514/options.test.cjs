@@ -20,6 +20,10 @@ test('keep third-party integrations, load one graphics backend and gate turns',(
   assert(s.indexOf('out/main.js')<s.indexOf('rusted-kinks/models.js'));
   assert.equal(s.split('kd5514-turns.js').length,2);
   assert.equal(s.split('rusted-kinks/turn-view.js').length,2);
+  assert.equal(s.split('rusted-kinks/shadows.js').length,2);
+  assert.equal(s.split('rusted-kinks/path-light.js').length,2);
+  assert(s.indexOf('rusted-kinks/path-light.js')<s.indexOf('rusted-kinks/shadows.js'));
+  assert(s.indexOf('rusted-kinks/shadows.js')<s.indexOf('rusted-kinks/settings.js'));
   assert(s.indexOf('kd5514-turns.js')<s.indexOf('rusted-kinks/turn-view.js'));
   assert(s.indexOf('rusted-kinks/turn-view.js')<s.indexOf('rusted-kinks/settings.js'));
   assert(s.includes('other-mod.js')&&s.includes('kd-hybrid-bootstrap.js'));
@@ -70,6 +74,25 @@ function menu(running=defaults,extra={}){
  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/settings.js'),'utf8'),box);
  box.draw();return box;
 }
+test('2D lighting migrates old preferences and changes live only on successful save',async()=>{
+ const {shadows,...old}=defaults;
+ assert.equal(shadows,'ray');
+ assert.equal(validate(old).shadows,'ray');
+ for(const profile of ['laptop','battery'])assert.equal(validate({...old,profile}).shadows,'off');
+ assert.throws(()=>validate({...old,shadows:'unsupported'}));
+ for(const renderer of ['pixi','native','on12']){
+  const m=menu({...defaults,renderer}),seen=[];
+  m.window.RKShadows={setMode(v){seen.push(v);return v}};
+  assert.match(m.row('shadows').name,/Ray traced/);
+  for(const mode of ['path','off','ray']){
+   await m.click('shadows');assert.equal(m.saved.shadows,mode);
+   assert.equal(seen.at(-1),mode);assert(m.notes.includes('Lighting updated.'));
+  }
+  m.window.rustedGraphics.save=async()=>{throw Error('failed')};
+  await m.click('shadows');assert.deepEqual(seen,['path','off','ray']);
+  assert.match(m.row('shadows').name,/Ray traced/);
+ }
+});
 test('Aggresive turn optimization applies after saving with ordinary optimizations off or on',async()=>{
  for(const nativeBackend of ['vulkan','dx11'])for(const turns of [false,true]){
   const m=menu({...defaults,turns},{nativeBackend}),seen=[];

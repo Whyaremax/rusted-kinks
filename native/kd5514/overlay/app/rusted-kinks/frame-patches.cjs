@@ -125,6 +125,15 @@ function primitive(s){
 
 const changes=[
  ...require('./turn-view.js').changes,
+ // Observe KD's mod-adjusted light list and only the actors KD actually
+ // draws. The shadow layer never changes vision, brightness or enemy AI.
+ ['KDUpdateVision','dd22d463d6bbebb8',s=>s.replace('KDVisionUpdate = 0;',
+  'globalThis.RKShadows?.capture(data); $&')],
+ ['KinkyDungeonDrawEnemies','7a3405f7256ae162',s=>s
+  .replace('{','{ const rkCasters=globalThis.RKShadows?.begin();')
+  .replace('sprite = KDDrawEnemySprite(kdenemyboard, enemy, tx, ty, CamX, CamY);',
+   '$& rkCasters?.push(tx,ty);')
+  .replace('KDWasInDanger = KDInDanger;', '$& if(rkCasters)globalThis.RKShadows.draw(CamX,CamY);')],
  ['DrawTextVisKD','f226f22d96504261',primitive],
  ['FillRectKD','9f4302067b837e3e',primitive],
  ['DrawRectKD','363c851c2af6d288',primitive],

@@ -7,6 +7,7 @@
  const tab='RustedKinksGraphics';
  const turnHelp="Only update game inside your view, helps with each turn's delay. Maybe break some mods in the process.".split('. ');
  let turnsApplied=false;
+ let lightingApplied=false;
  const vulkan=api.nativeBackend==='vulkan';
  const renderers=vulkan?{pixi:'PixiJS',native:'Native Vulkan'}:
   {pixi:'PixiJS / DX11',native:'Native DX11',on12:'PixiJS / 11 on 12'};
@@ -48,6 +49,7 @@
    return (vulkan?'Vulkan':'DX11')+' unavailable. Using PixiJS.';
   if(pending())return 'Saved. Restart KD to apply.';
   if(turnsApplied)return 'Saved. Applies on your next turn.';
+  if(lightingApplied)return 'Lighting updated.';
   if(active.renderer==='native'&&active.bc7&&!caps?.bc7)return 'BC7 unavailable on this device';
   if(caps&&(limited||
      !vulkan&&msaa()&&active.portraits&&!caps.portraitAA))return 'AA limited by device';
@@ -70,6 +72,11 @@
     api.save(next).then(saved=>{
      Object.assign(settings,saved);
      turnsApplied=false;
+     lightingApplied=false;
+     if(key==='shadows'&&window.RKShadows?.setMode(saved.shadows)===saved.shadows){
+      initial.shadows=saved.shadows;
+      lightingApplied=true;
+     }
      if(key==='aggressiveTurns'&&typeof window.RKTurnView?.setEnabled==='function'){
       const value=saved.aggressiveTurns;
       if(window.RKTurnView.setEnabled(value)===value){
@@ -92,6 +99,8 @@
  graphics.push(button('bc7','BC7 textures',[false,true],
   v=>!enabled()?'Native only':v?'On':unsupported()?'Unavailable':'Off',
   ()=>!enabled()||(!settings.bc7&&unsupported())));
+ const lighting={off:'Off',ray:'Ray traced',path:'Path traced'};
+ graphics.push(button('shadows','2D lighting',Object.keys(lighting),v=>lighting[v]));
  const performanceRows=[
   button('profile','Profile',Object.keys(profiles),v=>profiles[v]),
   button('turns','Turn optimizations',[true,false],v=>v?'On':'Off'),
@@ -154,9 +163,11 @@
     'Cycles through MSAA then SSAA');
    if(!vulkan)help(2,battery()?'Your AA choices stay saved':n>1?'SSAA covers the whole scene':'Smooths character layers');
    const row=vulkan?2:3;
-   help(row,'with this setting you may have');
-   help(row+.5,'improved vram usage but in exchange,');
-   help(row+1,'image will be noisy');
+   help(row-.3,'with this setting you may have');
+   help(row+.08,'improved vram usage but in exchange,');
+   help(row+.46,'image will be noisy');
+   help(row+1,settings.shadows==='path'?'Shadows and one diffuse bounce':
+    settings.shadows==='ray'?'Cached shadows from visible lights':'Use original dungeon lighting');
    help(5,'Performance > Profile for Battery saver');
    if(enabled()&&aa!==1)
     help(6,'AA buffer ~'+Math.round(bytes(aa,settings.profile)/1048576)+' MiB');

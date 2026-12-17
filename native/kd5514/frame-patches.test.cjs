@@ -31,7 +31,7 @@ test('5.5.14 frame changes are line stable and skip changed implementations',opt
  new vm.Script(patched);
  assert.equal(patched.split('\n').length,source.split('\n').length);
  assert.ok(patch(patched)===patched);
- for(const name of ['KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
+ for(const name of ['KDUpdateVision','KinkyDungeonDrawEnemies','KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
    'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList','ModelDrawLayer','KDCullModelContainerContainer',
    'DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){
   const fn=part(source,name);
