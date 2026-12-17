@@ -5,7 +5,7 @@ ComPtr<ID3D11Buffer> summaryBuffer;
 ComPtr<ID3D11UnorderedAccessView> outputFlags;
 unsigned capacity=0;
 atomic<unsigned> mapsReady{0},mapFailures{0},plans{0};
-atomic<unsigned long long> coveredTexels{0},emptyTexels{0};
+atomic<unsigned long long> coveredTexels{0},emptyTexels{0},trimmedTexels{0};
 atomic<long long> savedBytes{0};
 // Only the most recent stack is retained. The packet offset can change
 // when unrelated parts of the HUD are culled, so key by ordered records.
@@ -15,7 +15,7 @@ vector<float> previousLayers;
 size_t nextLayer=0;
 float previousWidth=0,previousHeight=0;
 unsigned reusedPlans=0;
-unsigned long long reusedCovered=0,reusedEmpty=0;
+unsigned long long reusedCovered=0,reusedEmpty=0,reusedTrimmed=0;
 atomic<unsigned> planHits{0};
 float clipLeft=0,clipTop=0,clipRight=0,clipBottom=0;
 bool partialClip=false;
@@ -91,7 +91,7 @@ void plan(const vector<float>& data,size_t first,const RECT& clip){
  for(size_t i=0;match&&i<candidates.size();i++)
   match=!memcmp(previousLayers.data()+34*i,data.data()+candidates[i],34*sizeof(float));
  if(match){
-  plans+=reusedPlans;coveredTexels+=reusedCovered;emptyTexels+=reusedEmpty;
+  plans+=reusedPlans;coveredTexels+=reusedCovered;emptyTexels+=reusedEmpty;trimmedTexels+=reusedTrimmed;
   planHits++;return;
  }
  // Never snapshot a stack while its asynchronous coverage readback is
@@ -102,7 +102,7 @@ void plan(const vector<float>& data,size_t first,const RECT& clip){
  for(auto& item:visible){item.valid=false;item.rects.clear();}
  unsigned made=0;
  vector<Grid> grids;
- unsigned long long covered=0,empty=0;
+ unsigned long long covered=0,empty=0,trimmed=0;
  for(size_t i=candidates.size();i-- >0;){
   size_t j=candidates[i];auto v=data.data()+j+6;
   if(v[23]!=-1||data[j+2]!=0||data[j+4]!=0||data[j+5]!=0||
@@ -126,38 +126,63 @@ void plan(const vector<float>& data,size_t first,const RECT& clip){
   }
   auto& result=visible[i];result.valid=true;made++;
   auto& rects=result.rects;
-  vector<size_t> above(cols,SIZE_MAX);
+  // Join runs on the coarse grid, but tighten each emitted rectangle to
+  // visible quadrants. Two neighboring runs can never overlap this way.
+  const auto oldEmpty=empty,oldCovered=covered;
+  struct Run {unsigned end=0,row=0;size_t index=0;};
+  vector<Run> above(cols);
   for(unsigned y=0;y<rows;y++){
    unsigned start=cols;
+   TileRect bounds{};
    for(unsigned x=0;x<=cols;x++){
-    bool draw=false;
     if(x<cols){
      unsigned flags=c.flags[y*cols+x];
      auto& top=aligned->opaque[(c.y/16+y)*stride+c.x/16+x];
-     unsigned area=min(16u,t.w-16*x)*min(16u,t.h-16*y);
-     if(!(flags&1))empty+=area;
-     else if(top)covered+=area;
-     else draw=true;
-     if(flags==1)top=1;
+     // Each even bit marks content. The next bit vetoes full opacity.
+     unsigned content=flags&0x55;
+     if((x+1)*16>=t.w+8)content&=0x11;
+     if((y+1)*16>=t.h+8)content&=0x05;
+     unsigned draw=content&~top;
+     // Only claim a partial edge tile when it ends at the full layer edge.
+     if(((x+1)*16<=t.w||c.x+t.w==c.width)&&((y+1)*16<=t.h||c.y+t.h==c.height))
+      top|=static_cast<unsigned char>(content&~(flags>>1));
+     if(draw){
+      const unsigned l=x*16+((draw&0x11)?0:8),r=min(t.w,x*16+((draw&0x44)?16:8));
+      const unsigned a=y*16+((draw&0x05)?0:8),b=min(t.h,y*16+((draw&0x50)?16:8));
+      if(start==cols){start=x;bounds={l,a,r,b};}
+      else{bounds.r=r;bounds.t=min(bounds.t,a);bounds.b=max(bounds.b,b);}
+      continue;
+     }
+     const unsigned area=min(16u,t.w-16*x)*min(16u,t.h-16*y);
+     if(content)covered+=area;else empty+=area;
     }
-    if(draw){if(start==cols)start=x;continue;}
     if(start==cols)continue;
-    unsigned bottom=min(t.h,(y+1)*16),right=min(t.w,x*16);
-    size_t prev=above[start];
-    if(prev<rects.size()&&rects[prev].b==y*16&&rects[prev].r==right)rects[prev].b=bottom;
-    else{above[start]=rects.size();rects.push_back({start*16,y*16,right,bottom});}
+    auto& prev=above[start];
+    if(prev.end==x&&prev.row==y){
+     auto& box=rects[prev.index];
+     box.l=min(box.l,bounds.l);box.r=max(box.r,bounds.r);box.b=bounds.b;
+    }else{
+     prev.index=rects.size();rects.push_back(bounds);
+    }
+    prev.end=x;prev.row=y+1;
     start=cols;
    }
   }
   // Pathological checkerboard masks are cheaper to draw as one rectangle.
-  if(rects.size()>1024)result.valid=false;
+  if(rects.size()>1024){
+   result.valid=false;empty=oldEmpty;covered=oldCovered;
+  }else{
+   unsigned area=0;
+   for(const auto& r:rects)area+=(r.r-r.l)*(r.b-r.t);
+   trimmed+=t.w*t.h-area-(empty-oldEmpty+covered-oldCovered);
+  }
  }
- plans+=made;coveredTexels+=covered;emptyTexels+=empty;
+ plans+=made;coveredTexels+=covered;emptyTexels+=empty;trimmedTexels+=trimmed;
  if(cacheable&&made){
   previousLayers.reserve(34*candidates.size());
   for(size_t j:candidates)previousLayers.insert(previousLayers.end(),data.data()+j,data.data()+j+34);
   previousWidth=w;previousHeight=h;
-  reusedPlans=made;reusedCovered=covered;reusedEmpty=empty;
+  reusedPlans=made;reusedCovered=covered;reusedEmpty=empty;reusedTrimmed=trimmed;
  }
 }
 void emit(const Instance& original,const Texture& t,size_t index){

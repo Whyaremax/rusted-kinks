@@ -938,7 +938,7 @@ static napi_value call(napi_env env,napi_callback_info ci){
   stat("presentPixels",double(e.presentPixels.load()));
   stat("unchanged",e.unchanged);stat("compactBytes",double(e.savedBytes.load()));
   stat("maps",e.mapsReady);stat("coverageErrors",e.mapFailures);stat("plans",e.plans);
-  stat("planHits",e.planHits);
+  stat("planHits",e.planHits);stat("trimmedTexels",double(e.trimmedTexels.load()));
   stat("coveredTexels",double(e.coveredTexels.load()));stat("emptyTexels",double(e.emptyTexels.load()));
   stat("storageSaved",double(e.storageSaved.load()));stat("compactTextures",e.compactTextures);
   stat("bc7BytesSaved",double(e.bc7BytesSaved.load()));stat("bc7Textures",e.bc7Textures);

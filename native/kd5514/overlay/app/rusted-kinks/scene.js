@@ -31,6 +31,7 @@ function trimImages(now){
  nextTrim=now+500;
  for(const b of active){
   if(b.framebuffer||b.destroyed||!b.sent||!b.valid||b.dirty||b.realWidth*b.realHeight<262144)continue;
+  if(rawImages.has(b))continue;
   const src=b.resource?.source;
   if(!(src instanceof HTMLImageElement)||!src.complete||!src.naturalWidth||!src.naturalHeight)continue;
   const prior=coldImages.get(b);
@@ -1087,9 +1088,45 @@ function encode(){
  }
  return new Uint8Array(v.buffer.slice(0,out*4));
 }
+// Experimental straight RGBA input for generated textures. If a mod takes
+// the canvas, keep it authoritative from that point on, including mod edits.
+const rawImages=new WeakMap();
+diag.directLighting=false;
+diag.directUploads=0;
+diag.createRGBA=(w,h)=>{
+ const image=new ImageData(w,h);
+ const base=new BaseTexture(null,{width:w,height:h,scaleMode:window.PIXI.SCALE_MODES.LINEAR});
+ let ctx;
+ rawImages.set(base,image);
+ Object.defineProperty(base.resource,'source',{
+  configurable:true,
+  get(){
+   const c=canvas(w,h);
+   ctx=c.getContext('2d',{willReadFrequently:true});
+   ctx.putImageData(image,0,0);
+   this.source=c;
+   return c;
+  },
+  set(value){
+   rawImages.delete(base);
+   Object.defineProperty(this,'source',{value,writable:true,configurable:true});
+  }
+ });
+ return {texture:new Texture(base),image,commit(){
+  if(base.destroyed)return;
+  if(ctx)ctx.putImageData(image,0,0);
+  base.update();
+ }};
+};
 // Snapshot dimensions before yielding. A mod may dispose or resize a source
 // while the previous upload is in transit. Atlas patches stay ordered.
 function upload(b){
+ const raw=rawImages.get(b);
+ if(raw&&raw.width===b.realWidth&&raw.height===b.realHeight){
+  const {width:w,height:h}=raw;
+  diag.directUploads++;
+  return {rgba:raw.data.slice(),w,h,header:[kd11Output.bc7?13:1,b.id,w,h],size:16+raw.data.length};
+ }
  const source=b.resource.source;
  if(!source&&!b.destroyed)throw Error('Missing source for texture '+b.id);
  const w=source?b.realWidth:1,h=source?b.realHeight:1;
@@ -1099,8 +1136,9 @@ function upload(b){
  const header=b.page?[10,b.id,b.x,b.y,w,h]:[kd11Output.bc7&&(!image||b.exact||/displacement/i.test(b.resource.src))?13:1,b.id,w,h];
  return {source,region:b.region,padded:b.padded,w,h,header,worker,size:header.length*4+4*w*h};
 }
-function pixels({source:s,w,h,header,region,padded},data,offset){
+function pixels({source:s,w,h,header,region,padded,rgba},data,offset){
  new Float32Array(data.buffer,offset,header.length).set(header);
+ if(rgba){data.set(rgba,offset+header.length*4);return}
  if(!s)return;
  const c=s instanceof HTMLCanvasElement&&s.width===w&&s.height===h?s:canvas(w,h);
  try{

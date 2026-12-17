@@ -43,6 +43,40 @@ async function open(compress=false){
  return {dx,frame,send};
 }
 
+test('portrait quadrants preserve thin edges, transparency, flips and layer replacement',{skip:disabled},async()=>{
+ const {dx,frame,send}=await open();
+ const layer=(id,...parts)=>[words(8,id,64,64,64,64,1,0,0,64,64),...parts,words(9)];
+ const patch=(l,t,r,b,alpha=1)=>words(12,1,8,l,t,r,b,1,1,1,alpha);
+ const plane=(id,marker,flip)=> {
+  const [l,r]=flip?[64,0]:[0,64];
+  return words(4,id,0,1,0,0,l,0,r,0,l,64,r,64,0,0,1,1,...white,
+   0,0,64,64,0,0,1,marker,0,1,1,1);
+ };
+ const draw=(marker,flip)=>frame(screen(),plane(2,marker,flip),plane(3,marker,flip));
+ async function compare(flip){
+  const reference=await draw(-2,flip);
+  const start=dx(5);
+  for(let i=0;i<12;i++){
+   const pixels=await draw(-1,flip);
+   assert(pixels.equals(reference),'tile removal changed a pixel');
+   if(dx(5).planHits>start.planHits)return;
+  }
+  assert.fail('coverage never reached a cached plan');
+ }
+ try{
+  await send(words(1,1,1,1),Buffer.from([255,255,255,255]),
+   ...layer(2,patch(3,3,5,5),patch(20,3,21,5,.5),patch(39,39,41,41),patch(60,60,64,64)),
+   ...layer(3,patch(0,0,12,12),patch(16,0,32,16,.5)));
+  await compare(false);
+  const stats=dx(5);
+  assert(stats.coveredTexels>0&&stats.trimmedTexels>0);
+  await compare(true);
+  await send(...layer(3,patch(0,0,12,12,.25)));
+  await compare(true);
+  assert.equal(dx(5).coverageErrors,0);
+ }finally{dx(6)}
+});
+
 test('exact upload packing, swizzles, auxiliary sampling, promotion and release',{skip:disabled},async()=>{
  const {dx,frame,send}=await open();
  try{

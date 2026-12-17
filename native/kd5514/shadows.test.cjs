@@ -51,6 +51,20 @@ function game(mode='ray'){
  }
  return {g,api,frame,lights,set,hidden,pixel,get sprite(){return sprite},read:()=>image.data.slice()};
 }
+test('switching native uploads keeps the same light samples and pixels',()=>{
+ const t=game('path'),before=t.frame(),pixels=t.read(),first=t.sprite;
+ let result;
+ t.g.KDNative={directLighting:true,createRGBA(w,h){
+  const image={data:new Uint8ClampedArray(w*h*4)};
+  return {image,texture:{destroy(){}},commit(){result=image.data.slice()}};
+ }};
+ assert.equal(t.frame(0,2,[],false).builds,before.builds);
+ assert.equal(first.destroyed,true);
+ assert.deepEqual(result,pixels);
+ t.g.KDNative.directLighting=false;
+ assert.equal(t.frame(0,2,[],false).builds,before.builds);
+ assert.deepEqual(t.read(),pixels);
+});
 test('the player and camera move without resetting a torch, including fractional scroll and zoom',()=>{
  const a=game(),{frame,g,set}=a;
  set(11,10,'D');

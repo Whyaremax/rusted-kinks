@@ -1,5 +1,7 @@
 # rusted kinks
 
+**[Download edge for Windows x64](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Windows-x64.zip)** · Experimental build for KD 5.5.14. This link follows the latest push to `edge`. It includes finer portrait layer culling and optional direct lighting uploads.
+
 performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experimental).
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
@@ -63,6 +65,10 @@ fps counts frames sent to the display. updates/s is how often kd runs. so if you
 **Frame limit** on Desktop defaults to 60. click through 90, 120 and 144 to get to **Display**, which follows your display refresh rate. higher limits also run kd and mods more often, so expect more power usage.
 
 **Idle menus** is off by default. turn it on to check inventory and pause less often once the picture stops changing. input wakes it up. a mod that changes something on its own might take about a tenth of a second to show up. if you're writing one, `window.KDNative?.wake?.()` asks for a check on the next frame.
+
+**Experimental native lighting uploads** are off by default. with Native and 2D lighting on, run `KDNative.directLighting = true` in the game console to send shadow pixels straight to the native upload queue. set it to `false` to switch back. it resets when you restart.
+
+for mods generating their own pixels, check for `window.KDNative?.createRGBA` first and keep your usual canvas path for PixiJS. `const layer = KDNative.createRGBA(width, height)` gives you a `layer.texture` for your sprite. write straight RGBA bytes into `layer.image.data` and call `layer.commit()` after each change. reading `layer.texture.baseTexture.resource.source` switches that texture to canvas so edits from other mods still show up.
 
 since v0.1.7 mod will use folder ish look to seperate out the configs.
 

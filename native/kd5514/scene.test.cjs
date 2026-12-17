@@ -4,6 +4,32 @@ const assert=require('node:assert/strict'),test=require('node:test');
 const vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
 const file=path.join(__dirname,'overlay/app/rusted-kinks/scene.js');
 const source=fs.readFileSync(file,'utf8');
+test('direct RGBA snapshots survive edits and disposal, and canvas access restores mod control',()=>{
+ const {lab,box,stats}=runtime();
+ assert.equal(stats.directLighting,false);
+ box.ImageData=class{
+  constructor(width,height){Object.assign(this,{width,height,data:new Uint8ClampedArray(width*height*4)})}
+ };
+ let writes=0;
+ box.document.createElement=()=>({getContext:()=>({putImageData(){writes++}})});
+ box.kd11Output.bc7=true;
+ const t=stats.createRGBA(1,1),base=t.texture.baseTexture;
+ t.image.data.set([213,43,7,2]);t.commit();
+ const entry=lab.upload(base);
+ t.image.data.fill(0);t.commit();t.texture.destroy(true);
+ const bytes=new Uint8Array(entry.size+4);
+ lab.pixels(entry,bytes,4);
+ assert.deepEqual([...new Float32Array(bytes.buffer,4,4)],[13,base.id,1,1]);
+ assert.deepEqual([...bytes.slice(20)],[213,43,7,2]);
+ assert.equal(writes,0);
+ const other=stats.createRGBA(1,1),b=other.texture.baseTexture;
+ box.kd11Output.bc7=false;
+ assert.equal(lab.upload(b).header[0],1);
+ const canvas=b.resource.source;
+ assert.equal(lab.upload(b).source,canvas);
+ other.commit();
+ assert.equal(writes,2);
+});
 function runtime(mode='laptop',idleFrames=false){
  const box={window:{},events:{},kd11Output:{mode,idleFrames,onRefresh:fn=>{box.refresh=fn}},
   addEventListener:(event,fn)=>{box.events[event]=fn},fetch(){},

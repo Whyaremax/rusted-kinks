@@ -5,6 +5,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--edge', action='store_true', help='write the rolling experimental build under edge/')
 parser.add_argument('--linux', action='store_true',
                     help='package vulkan/build/kdvk.node instead of the Windows DX11 build')
 parser.add_argument('--compact', action='store_true',
@@ -42,9 +43,14 @@ else:
         files[sources + name] = base / name
 platform = 'Linux' if linux else 'Windows'
 out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-rc.1-KD-5.5.14-{platform}-x64.zip'
+if args.edge:
+    out = root / 'edge' / f'Rusted-Kinks-edge-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 payload = {'resources/app/' + name: file.read_bytes() for name, file in files.items()}
 binary = payload['resources/app/' + native]
+if args.edge:
+    notice = 'resources/app/rusted-kinks/legal/NOTICE.txt'
+    payload[notice] = b'Experimental edge build. Base version follows.\n' + payload[notice]
 if linux:
     # ELF64, little-endian, ET_DYN, EM_X86_64.
     if len(binary) < 64 or binary[:7] != b'\x7fELF\x02\x01\x01' or binary[16:20] != b'\x03\x00\x3e\x00':
@@ -62,7 +68,8 @@ else:
     pe = int.from_bytes(binary[60:64], 'little')
     if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
         raise ValueError('Expected a Windows x64 native module')
-wasm = out.parent / 'path.wasm'
+wasm = base / 'dist' / 'path.wasm'
+wasm.parent.mkdir(exist_ok=True)
 subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib',
                 '-C', 'opt-level=3', '-C', 'strip=symbols', '-C', 'link-arg=-zstack-size=65536',
                 str(base / 'path.rs'), '-o', str(wasm)], check=True)

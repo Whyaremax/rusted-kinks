@@ -142,18 +142,26 @@
   stats.tiles++;
   return e.tiles[i]=out;
  }
- function makeSurface(w,h){
+ function makeSurface(w,h,direct){
   if(surface){
    const {sprite}=surface;
    sprite.removeFromParent();sprite.texture.destroy(true);sprite.destroy();
   }
-  const canvas=document.createElement('canvas');
-  canvas.width=w;canvas.height=h;
-  const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  const sprite=new PIXI.Sprite(PIXI.Texture.from(canvas,{scaleMode:PIXI.SCALE_MODES.LINEAR}));
+  let image,texture,commit;
+  if(direct){
+   ({image,texture,commit}=globalThis.KDNative.createRGBA(w,h));
+  }else{
+   const canvas=document.createElement('canvas');
+   canvas.width=w;canvas.height=h;
+   const ctx=canvas.getContext('2d',{willReadFrequently:true});
+   image=ctx.createImageData(w,h);
+   texture=PIXI.Texture.from(canvas,{scaleMode:PIXI.SCALE_MODES.LINEAR});
+   commit=()=>{ctx.putImageData(image,0,0);texture.baseTexture.update()};
+  }
+  const sprite=new PIXI.Sprite(texture);
   sprite.name='RKShadows';sprite.zIndex=-1.5;
   kdgameboard.addChild(sprite);
-  return {sprite,ctx,w,h,image:ctx.createImageData(w,h),energy:new Float32Array(w*h*5)};
+  return {sprite,direct,commit,w,h,image,energy:new Float32Array(w*h*5)};
  }
  function visible(x,y){
   return x>=0&&y>=0&&x<map.GridWidth&&y<map.GridHeight&&KinkyDungeonVisionGet(x,y)>0;
@@ -229,7 +237,7 @@
    }
  }
  function composite(entries,view){
-  const {energy,image,ctx,sprite}=surface;
+  const {energy,image,commit}=surface;
   energy.fill(0);
   for(const {e,color} of entries)accumulate(e,color,view);
   const rgba=image.data;
@@ -246,8 +254,7 @@
     rgba[p]=r*scale;rgba[p+1]=g*scale;rgba[p+2]=b*scale;
    }else rgba[p]=rgba[p+1]=rgba[p+2]=0;
   }
-  ctx.putImageData(image,0,0);
-  sprite.texture.baseTexture.update();stats.uploads++;
+  commit();stats.uploads++;
  }
  function render(cx,cy){
   expire(KinkyDungeonCurrentTick);
@@ -262,6 +269,8 @@
   const camera=[cx,cy,x,y,right,bottom,cell].join(',');
   for(let i=0;i<casters.length;i++)casters[i]=Math.round(casters[i]*N)/N;
   const actors=casters.join(',');
+  const direct=!!(globalThis.KDNative?.directLighting&&typeof globalThis.KDNative.createRGBA==='function');
+  if(surface&&surface.direct!==direct)dirty=true;
   if(!dirty&&lastCamera===camera&&actors===lastActors&&map.Grid===terrain&&
      KDLightBlockers===blockers&&KDMapExtraData.VisionGrid===vision)return;
   terrain=map.Grid;blockers=KDLightBlockers;vision=KDMapExtraData.VisionGrid;
@@ -282,8 +291,8 @@
   const view={x:Math.max(x,0,minX),y:Math.max(y,0,minY),
    right:Math.min(right,map.GridWidth,maxX),bottom:Math.min(bottom,map.GridHeight,maxY)};
   const w=cols*N,h=rows*N;
-  if(!surface||surface.w!==w||surface.h!==h||surface.sprite.destroyed){
-   surface=makeSurface(w,h);previous='';
+  if(!surface||surface.direct!==direct||surface.w!==w||surface.h!==h||surface.sprite.destroyed){
+   surface=makeSurface(w,h,direct);previous='';
   }
   const sprite=surface.sprite;
   sprite.position.set((view.x-cx)*cell,(view.y-cy)*cell);sprite.scale.set(cell/N);
