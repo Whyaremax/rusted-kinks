@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7.8-rc.2
+
+native dx11 skips more of the empty space around thin restraints and the parts covered by other layers. kd still decides what goes on top.
+
+added experimental direct uploads for 2D lighting. run `KDNative.directLighting = true` in the game console to try it. off by default.
+
+## 0.1.7.8-rc.1
+
+added ray traced shadows and optional single-bounce lighting. torch shadows stay cached for 85 turns after leaving view.
+
 ## 0.1.7.7
 
 fixed stale clothing layers and the black player placeholder during portrait updates. improved native support for mod textures, masks and animated meshes.

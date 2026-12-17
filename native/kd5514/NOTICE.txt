@@ -1,4 +1,4 @@
-Rusted Kinks for KD 5.5.14, v0.1.7.8-rc.1
+Rusted Kinks for KD 5.5.14, v0.1.7.8-rc.2
 Copyright 2026 Rusted Kinks contributors. Independent community patch for Kinky Dungeon by Ada18980.
 
 The patch includes modified portions of Kinky Dungeon under the Mozilla Public License 2.0.

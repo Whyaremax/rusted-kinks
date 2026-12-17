@@ -42,7 +42,7 @@ else:
     for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1'):
         files[sources + name] = base / name
 platform = 'Linux' if linux else 'Windows'
-out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-rc.1-KD-5.5.14-{platform}-x64.zip'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-rc.2-KD-5.5.14-{platform}-x64.zip'
 if args.edge:
     out = root / 'edge' / f'Rusted-Kinks-edge-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)

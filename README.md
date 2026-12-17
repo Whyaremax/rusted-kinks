@@ -1,12 +1,14 @@
 # rusted kinks
 
-**[Download edge for Windows x64](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Windows-x64.zip)** · Experimental build for KD 5.5.14. This link follows the latest push to `edge`. It includes finer portrait layer culling and optional direct lighting uploads.
-
 performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experimental).
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
 [windows 0.1.7.7](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.7/Rusted-Kinks-v0.1.7.7-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.7)
+
+**[v0.1.7.8-rc.2](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.8-rc.2)** · Windows x64 release candidate with 2D lighting and finer portrait layer culling.
+
+**[Download edge for Windows x64](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Windows-x64.zip)** · The latest experimental build for KD 5.5.14. This link follows the latest push to `edge`.
 
 ## how to install
 
