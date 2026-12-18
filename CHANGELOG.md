@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7.8-rc.3
+
+fixed wall torches leaving the bricks next to them dark in ray and path mode.
+
+added automatic mipmapping for scaled down images on native dx11. kd can reuse a smaller copy of a character layer instead of uploading the full image for a tiny sprite.
+
 ## 0.1.7.8-rc.2
 
 native dx11 skips more of the empty space around thin restraints and the parts covered by other layers. kd still decides what goes on top.

@@ -530,6 +530,103 @@ test('retired labels reuse only matching pixels and drop stale or externally upd
  assert.notEqual(label().texture.baseTexture.id,u.id);
  assert.deepEqual(Array.from(lab.trim(0,16)),[b.id,u.id]);
 });
+function mipRuntime(mode='laptop'){
+ const rt=runtime(mode);
+ rt.box.HTMLCanvasElement=class {};
+ rt.box.HTMLImageElement=class {
+  constructor(src='/mod.png',w=256,h=256){
+   this.width=this.naturalWidth=w;this.height=this.naturalHeight=h;this.src=src;this.complete=true;
+  }
+ };
+ return rt;
+}
+test('mip selection uses physical size on both axes, reuses a level and invalidates source edits',()=>{
+ const {box,Sprite,Texture,lab,stats}=mipRuntime('desktop');
+ const t=Texture.from(new box.HTMLImageElement()),base=t.baseTexture,o=new Sprite(t);
+ const render=(x,y=x)=>{o.scale.set(x,y);return lab.frame({},o)};
+ assert.equal(render(.5).words[8],base.id); // desktop outputs two pixels per logical unit
+ assert.equal(render(.125,.5).words[8],base.id);
+ const small=render(.125),level=base.mips[2];
+ assert.equal(small.words[8],level.id);
+ assert.deepEqual([...small.words.slice(13,21)],[0,0,32,0,0,32,32,32]);
+ assert.equal(level.realWidth,64);assert.equal(t.width,256);
+ assert.equal(render(.1).ids.length,0);assert.equal(stats.mipStats().hits,1);
+ assert.equal(render(.25).words[8],base.mips[1].id);
+ assert.equal(render(.125).words[8],level.id);
+ stats.mipmaps=false;assert.equal(render(.125).words[8],base.id);
+ stats.mipmaps=true;const prior=base.mips[1].id;base.update();
+ const changed=render(.125);
+ assert.notEqual(changed.words[8],level.id);
+ assert.deepEqual([...changed.release],[prior,level.id]);
+ base.destroy();assert.equal(base.mips,null);
+});
+test('private mip levels isolate BC7 atlas frames, halve odd sizes and renew shifted or edited slices',()=>{
+ const {box,lab,Texture,Rectangle,Sprite}=mipRuntime();
+ box.kd11Output.bc7=true;
+ const input=new box.HTMLImageElement('/TextureAtlas/models/items.png',1024,1024);
+ const b=Texture.from(input).baseTexture,t=new Texture(b,new Rectangle(8,7,129,131));
+ const o=new Sprite(t);o.scale.set(.125);
+ const calls=[];
+ box.document.createElement=()=>({getContext:()=>({
+  drawImage(...args){calls.push(args.slice(1))},getImageData:()=>({data:new Uint8Array(17*17*4)})
+ })});
+ const draw=()=>lab.frame({},o);
+ const first=draw(),m=t.slice.baseTexture.mips[3];
+ assert.equal(first.words[8],m.id);
+ assert.deepEqual([...first.words.slice(21,25)],[0,0,1,1]);
+ const entry=lab.upload(m);
+ assert.deepEqual([...entry.header],[1,m.id,17,17]);
+ lab.pixels(entry,new Uint8Array(entry.size),0);
+ assert.deepEqual(calls,[[8,7,129,131,0,0,65,66],[0,0,65,66,0,0,33,33],[0,0,33,33,0,0,17,17]]);
+ assert.equal(draw().ids.length,0);
+ t.frame.x=141;const moved=draw();assert.notEqual(moved.words[8],m.id);
+ assert.deepEqual([...moved.release],[m.id]);
+ b.update();assert.notEqual(draw().words[8],moved.words[8]);
+});
+test('point samples, partial UVs, mask data, live canvases and render targets bypass mipmapping',()=>{
+ const {box,Sprite,Texture,Rectangle,RenderTexture,lab}=mipRuntime();
+ const check=t=>{
+  const o=new Sprite(t);o.scale.set(.125);
+  assert.equal(lab.frame({},o).words[8],t.baseTexture.id);
+  assert.equal(t.baseTexture.mips,undefined);
+ };
+ const t=Texture.from(new box.HTMLImageElement()),b=t.baseTexture;
+ b.scaleMode=0;check(t);b.scaleMode=1;
+ b.exact=true;check(t);b.exact=false;
+ check(new Texture(b,new Rectangle(0,0,80,80)));
+ check(Texture.from(new box.HTMLImageElement('DisplacementMaps/ribbon.png')));
+ check(Texture.from(Object.assign(new box.HTMLCanvasElement(),{width:256,height:256})));
+ const rt=RenderTexture.create({width:256,height:256});rt.baseTexture.sent=true;check(rt);
+});
+test('queued mip uploads survive same-frame replacement until after the old draw',()=>{
+ const {box,Sprite,Texture,RenderTexture,lab}=mipRuntime();
+ box.performance=performance;
+ const renderer=new lab.Renderer({},{width:2000,height:1000,resolution:1});
+ const target=RenderTexture.create({width:128,height:128,resolution:2});
+ const t=Texture.from(new box.HTMLImageElement()),o=new Sprite(t);o.scale.set(.125);
+ renderer.render(o,{renderTexture:target});
+ const m=lab.queued[0];assert.equal(m.realWidth,64);
+ t.baseTexture.update();renderer.render(o,{renderTexture:target});
+ assert.equal(lab.queued.length,2);assert(m.retired);
+ assert.equal(lab.offscreen()[8],m.id);
+ assert.equal(lab.offscreen()[49],lab.queued[1].id);
+ assert.deepEqual([...lab.trim(0,1)],[m.id]);
+});
+test('a mod switching atlas frames during a pass keeps both the full and reduced uploads intact',()=>{
+ const {box,Sprite,Texture,Rectangle,RenderTexture,lab}=mipRuntime();
+ box.performance=performance;
+ const renderer=new lab.Renderer({},{width:2000,height:1000,resolution:1});
+ const target=RenderTexture.create({width:256,height:256});
+ const source=new box.HTMLImageElement('/TextureAtlas/models/two.png',512,256);
+ const t=new Texture(Texture.from(source).baseTexture,new Rectangle(0,0,256,256)),o=new Sprite(t);
+ renderer.render(o,{renderTexture:target});
+ o.scale.set(.25);renderer.render(o,{renderTexture:target});
+ t.frame.x=256;renderer.render(o,{renderTexture:target});
+ const [full,small,next]=lab.queued;
+ assert.equal(lab.upload(full).source,source);assert(full.retired&&small.retired);
+ assert.equal(full.region[0],0);assert.equal(small.region[0],0);
+ assert.equal(next.region[0],256);assert(!next.retired);
+});
 test('BC7 grows private color slices only, replicating edge texels without changing geometry',()=>{
  const {Texture,Rectangle,box,lab}=runtime();
  box.HTMLCanvasElement=class {};

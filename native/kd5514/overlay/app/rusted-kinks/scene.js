@@ -92,9 +92,21 @@ class BaseTexture{
   this.resource={source,src:source?.src||''};this.framebuffer=opts.target?{}:null;
   this._glTextures={};this.textureCacheIds=[];this.setSize(opts.width??(source?.width||0)/this.resolution,opts.height??(source?.height||0)/this.resolution);
  }
- setSize(w,h){this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0}
- update(){this.dirty=true;this.revision=(this.revision||0)+1;wakeScreen()}
- dispose(){if(this.sent){release.push(this.id);active.delete(this);this.sent=false}}
+ setSize(w,h){
+  if(this.mips)dropMips(this);
+  this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0;
+ }
+ update(){
+  if(this.mips)dropMips(this);
+  this.dirty=true;this.revision=(this.revision||0)+1;wakeScreen();
+ }
+ dispose(){
+  if(this.mips)dropMips(this);
+  if(this.sent){
+   if(this.mipLevel)mipStats.residentBytes-=4*this.realWidth*this.realHeight;
+   release.push(this.id);active.delete(this);this.sent=false;
+  }
+ }
  destroy(){if(this.labelKey)retireLabel(this);this.dispose();this.destroyed=true;this.valid=false;this.resource.source=null}
 }
 class Texture{
@@ -631,6 +643,10 @@ function quad(b,o,m,x,y,w,h,u,v,U,V,tint,alpha,clip,fx,shape=null,light=0,fog=0,
  if(!corners&&(ax+Math.max(0,bx)+Math.max(0,cx)<=clip[0]||ay+Math.max(0,by)+Math.max(0,cy)<=clip[1]||
   ax+Math.min(0,bx)+Math.min(0,cx)>=clip[2]||ay+Math.min(0,by)+Math.min(0,cy)>=clip[3]))return;
  if(b.framebuffer&&!b.sent)return;
+ if(diag.mipmaps&&b.scaleMode&&!b.framebuffer&&!shape&&!corners&&!rotate&&!light&&!fog&&!u&&!v&&!atlasTexture){
+  const mip=selectMip(b,bx,by,cx,cy,U,V);
+  if(mip){b=mip;U=V=1}
+ }
  const part=atlasTexture&&packedFrame(atlasTexture,b,bx,by,cx,cy);
  if(part){part.page.used=clock;rotate=part.offset}
  else{b.used=clock;if(!b.framebuffer&&(!b.sent||b.dirty))uploads.add(b)}
@@ -724,14 +740,77 @@ function packedFrame(t,b,bx,by,cx,cy){
  if(w>1024||h>1024)return null;
  return allocateFrame(t,b,f,w,h,pad,left,top);
 }
+// Keep one GPU texture per requested level, not a full pyramid for every
+// sheet. Measure both transformed axes in destination pixels. This keeps a
+// thin, stretched sprite sharp and never changes the public Pixi geometry.
+const mipStats={hits:0,uploads:0,bytes:0,sourceBytes:0,residentBytes:0};
+diag.mipmaps=true;
+diag.mipStats=()=>({...mipStats});
+// A mod can replace its source between two offscreen draws in one packet.
+// Release superseded private textures only after those draws have executed.
+function retireImage(b){
+ if(!uploads.has(b)){b.dispose();return}
+ if(b.mips)dropMips(b);
+ b.retired=true;release.push(b.id);
+}
+function dropMips(b){
+ for(const m of b.mips)if(m)retireImage(m);
+ b.mips=null;
+}
+function selectMip(b,bx,by,cx,cy,U,V){
+ if(b.exact||b.gameAtlas||b.realWidth*b.realHeight<4096||rawImages.has(b))return;
+ const w=b.region?.[2]??b.realWidth,h=b.region?.[3]??b.realHeight;
+ if(Math.abs(U*b.realWidth-w)>.001||Math.abs(V*b.realHeight-h)>.001)return;
+ const res=drawingTarget?drawingTarget.resolution:outputScale;
+ const ratio=Math.max((bx*bx+by*by)/(w*w),(cx*cx+cy*cy)/(h*h))*res*res;
+ if(!(ratio>0&&ratio<=.25))return;
+ const s=b.resource.source;
+ if(typeof HTMLImageElement==='undefined'||!(s instanceof HTMLImageElement)||!s.complete||
+    !s.naturalWidth||!s.naturalHeight||/displacement|\.gif(?:[?#]|$)/i.test(b.resource.src)||
+    !b.region&&(s.naturalWidth!==w||s.naturalHeight!==h))return;
+ const level=Math.min(5,Math.floor(-.5*Math.log2(ratio))),factor=1<<level;
+ const levels=b.mips??=[];
+ let m=levels[level];
+ if(!m||m.resource.source!==s||m.resource.src!==s.src){
+  if(m)retireImage(m);
+  m=levels[level]=new BaseTexture(s,{width:Math.ceil(w/factor),height:Math.ceil(h/factor),scaleMode:1});
+  m.region=b.region||[0,0,w,h];m.mipLevel=level;
+ }else if(m.sent||uploads.has(m))mipStats.hits++;
+ return m;
+}
+// Generate only on upload or explicit CPU readback. Repeated 2:1 bilinear
+// reductions average premultiplied colours. Start at the exact frame bounds
+// so adjacent atlas art and BC7 edge padding never enter the pyramid.
+function drawMip(target,source,region,level){
+ let [x,y,w,h]=region,tmp;
+ try{
+  for(let i=1;i<=level;i++){
+   const W=Math.ceil(w/2),H=Math.ceil(h/2);
+   const c=i===level?target:canvas(W,H);
+   const g=c.getContext('2d',{willReadFrequently:true});
+   g.imageSmoothingEnabled=true;g.imageSmoothingQuality='low';
+   g.drawImage(source,x,y,w,h,0,0,W,H);
+   if(tmp)tmp.width=tmp.height=0;
+   tmp=i===level?null:c;
+   source=c;x=y=0;w=W;h=H;
+  }
+ }finally{if(tmp)tmp.width=tmp.height=0}
+}
 // Character sheets have different scale factors and mask sampling rules.
 function sampled(t){
  if(!t?.valid||t.rotate||t.baseTexture.framebuffer||t.baseTexture.gameAtlas)return t;
  const b=t.baseTexture,f=t.frame,r=b.resolution;
- if(t.slice)return t.slice;
+ if(t.slice){
+  const sub=t.slice.baseTexture;
+  const [x,y,w,h]=sub.region;
+  if(sub.resource.source===b.resource.source&&sub.sheetRevision===b.revision&&sub.scaleMode===b.scaleMode&&
+     sub.resolution===r&&x===Math.round(f.x*r)&&y===Math.round(f.y*r)&&w===Math.round(f.width*r)&&h===Math.round(f.height*r))return t.slice;
+  retireImage(sub);t.slice=null;
+ }
  if(f.width*f.height*2>b.width*b.height||!b.resource.src.includes('/TextureAtlas/')||b.resource.src.includes('/game_'))return t;
  const sub=new BaseTexture(b.resource.source,{width:f.width,height:f.height,resolution:r,scaleMode:b.scaleMode});
  const w=sub.realWidth,h=sub.realHeight;
+ sub.sheetRevision=b.revision;
  sub.region=[Math.round(f.x*r),Math.round(f.y*r),w,h];
  // Only private color slices can grow. Preserve their logical frame and
  // UV extent. A replicated edge avoids a seam at the last BC7 block.
@@ -1134,16 +1213,21 @@ function upload(b){
  const worker=image&&!b.exact&&!/displacement/i.test(b.resource.src)&&!b.region&&!b.page&&source.complete&&source.naturalWidth===w&&source.naturalHeight===h&&
   w*h>=262144&&/\.png(?:[?#]|$)/i.test(b.resource.src);
  const header=b.page?[10,b.id,b.x,b.y,w,h]:[kd11Output.bc7&&(!image||b.exact||/displacement/i.test(b.resource.src))?13:1,b.id,w,h];
- return {source,region:b.region,padded:b.padded,w,h,header,worker,size:header.length*4+4*w*h};
+ if(b.mipLevel){
+  mipStats.uploads++;mipStats.bytes+=4*w*h;mipStats.sourceBytes+=4*b.region[2]*b.region[3];
+  if(!b.retired&&!b.sent)mipStats.residentBytes+=4*w*h;
+ }
+ return {source,region:b.region,padded:b.padded,mipLevel:b.mipLevel,w,h,header,worker,size:header.length*4+4*w*h};
 }
-function pixels({source:s,w,h,header,region,padded,rgba},data,offset){
+function pixels({source:s,w,h,header,region,padded,mipLevel,rgba},data,offset){
  new Float32Array(data.buffer,offset,header.length).set(header);
  if(rgba){data.set(rgba,offset+header.length*4);return}
  if(!s)return;
  const c=s instanceof HTMLCanvasElement&&s.width===w&&s.height===h?s:canvas(w,h);
  try{
   const g=c.getContext('2d',{willReadFrequently:true});
-  if(padded)g.drawImage(s,...region,0,0,region[2],region[3]);
+  if(mipLevel)drawMip(c,s,region,mipLevel);
+  else if(padded)g.drawImage(s,...region,0,0,region[2],region[3]);
   else if(region)g.drawImage(s,...region,0,0,w,h);
   else if(c!==s)g.drawImage(s,0,0,w,h);
   const start=offset+header.length*4;
@@ -1315,7 +1399,8 @@ function extractCanvas(t){
   const output=c.getContext('2d',{willReadFrequently:true});
   let scratch;
   let g=output;
-  if(s)g.drawImage(s,...b.region,0,0,b.region[2],b.region[3]);
+  if(b.mipLevel)drawMip(c,s,b.region,b.mipLevel);
+  else if(s)g.drawImage(s,...b.region,0,0,b.region[2],b.region[3]);
   if(!pass)return c;
   if(pass.background)g.drawImage(pass.background,0,0,c.width,c.height);
   g.scale(c.width/b.width,c.height/b.height);
@@ -1483,6 +1568,10 @@ class Renderer{
     bounds(this.view);this.checkBoundsAt=start+200;
    }
    trimImages(start);if(labels.size)trimLabels();
+   if(mipStats.residentBytes>32*1024*1024)for(const b of active){
+    if(b.mipLevel&&b.used<clock&&!uploads.has(b))b.dispose();
+    if(mipStats.residentBytes<=32*1024*1024)break;
+   }
    if(clock%180===0)for(const b of active)if(!b.framebuffer&&clock-b.used>3600){
     if(pages.delete(b))b.destroy();else b.dispose();
    }
@@ -1497,6 +1586,7 @@ class Renderer{
    const queue=[];
    for(const entry of uploads){
     queue.push(upload(entry));
+    if(entry.retired){active.delete(entry);entry.sent=false;continue}
     const b=entry.page||entry;b.sent=true;b.dirty=false;active.add(b);
    }
    uploads.clear();

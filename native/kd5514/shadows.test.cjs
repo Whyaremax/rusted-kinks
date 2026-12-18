@@ -51,6 +51,40 @@ function game(mode='ray'){
  }
  return {g,api,frame,lights,set,hidden,pixel,get sprite(){return sprite},read:()=>image.data.slice()};
 }
+for(const mode of ['ray','path']){
+ test(mode+' casts along the exposed face of a stock torch wall and stops at obstructions',()=>{
+  const a=game(mode),{g,frame,set,hidden,pixel}=a;
+  for(let x=3;x<=15;x++)set(x,10,'1');
+  const torch={x:9,y:10,y_orig:11,brightness:6,color:0xff4e20};
+  function draw(){
+   a.api.capture({lights:[],effecttilelights:[torch]});
+   return frame(0,2,[],false);
+  }
+  const first=draw(),left=pixel(8,8),right=pixel(10,8);
+  for(const p of [left,right]){
+   assert.deepEqual(p.slice(0,3),[255,78,32]);
+   assert(p[3]>20&&p[3]>pixel(12,8)[3]);
+  }
+  assert(pixel(11,9)[0]>0); // floor alongside the torch
+  assert.equal(pixel(9,7)[0],0); // opposite side of the wall
+  g.KinkyDungeonCurrentTick++;g.KinkyDungeonPlayerEntity.x++;
+  assert.equal(draw().rays,first.rays);
+  hidden.add('8,10');draw();assert.deepEqual(pixel(8,8),[0,0,0,0]);
+  hidden.clear();set(10,11,'D');assert.equal(draw().invalidations,1);
+  assert.deepEqual(pixel(11,8),[0,0,0,0]);
+  assert.deepEqual(pixel(8,8),left);
+  set(10,11,'d');draw();assert.deepEqual(pixel(10,8),right);
+  delete torch.y_orig;assert.equal(draw().invalidations,3);
+  assert(pixel(11,9)[3]>40); // the centred light casts a shadow here, even with a bounce
+ });
+ test(mode+' only colours the first opaque receiver and keeps the shadow behind it',()=>{
+  const a=game(mode);
+  a.set(10,10,'1');a.set(11,10,'1');a.frame();
+  assert.deepEqual(a.pixel(10,8).slice(0,3),[255,170,85]);
+  assert.deepEqual(a.pixel(11,8),[0,0,0,0]);
+  assert(a.pixel(12,8)[3]>40);
+ });
+}
 test('switching native uploads keeps the same light samples and pixels',()=>{
  const t=game('path'),before=t.frame(),pixels=t.read(),first=t.sprite;
  let result;

@@ -20,11 +20,11 @@
   const s=2*(i+.5)/samples-1;
   tangent[i]=s;normal[i]=Math.sqrt(1-s*s);
  }
- function bounce({size,originX,originY,lightX,lightY,radius,blocked,direct}){
+ function bounce({size,originX,originY,lightX,lightY,radius,blocked,direct,offsetY=0}){
   const out=new Float32Array(size*size);
   // The input places integer coordinates at tile centres. Grid traversal
   // instead uses integers for the boundaries between adjacent cells.
-  const x0=lightX-originX+.5,y0=lightY-originY+.5;
+  const x0=lightX-originX+.5,y0=lightY-originY+.5+offsetY;
   if(!(radius>0&&Number.isFinite(radius)&&x0>=0&&y0>=0&&x0<size&&y0<size))return out;
 
   // Walk exact cell crossings. Only the source can launch reflected paths.

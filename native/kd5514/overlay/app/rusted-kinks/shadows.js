@@ -46,7 +46,7 @@
    (KDLightBlockers.size>0&&KDLightBlockers.has(x+','+y));
  }
  // Compare only the light's own disk, including tiles touching its rim.
- // Ignore the emitter tile itself (wall sconces). Never key on the player,
+ // The emitter tile is checked separately. Never key on the player,
  // camera, frame count or the identity of KD's regenerated light list.
  function footprint(e,fill){
   const {size,originX,originY,blocked,radius}=e,r=size>>1;
@@ -59,15 +59,16 @@
   }
   return true;
  }
- function getLight(key,x,y,radius){
+ function getLight(key,x,y,radius,sconce){
   let e=cache.get(key);
-  if(e&&e.radius===radius&&footprint(e,false)){
+  if(e&&e.radius===radius&&e.sconce===sconce&&footprint(e,false)){
    stats.hits++;
   }else{
    if(e)stats.invalidations++;
    const r=Math.ceil(radius),size=2*r+1;
-   e={id:++serial,lightX:x,lightY:y,radius,size,originX:x-r,originY:y-r,
+   e={id:++serial,lightX:x,lightY:y,radius,size,sconce,offsetY:sconce ? .501 : 0,originX:x-r,originY:y-r,
     blocked:new Uint8Array(size*size),tiles:new Array(size*size)};
+   if(sconce)e.blocked[size*size>>1]=1;
    footprint(e,true);stats.builds++;
   }
   e.used=tick;
@@ -75,22 +76,28 @@
   if(cache.size>MAX_LIGHTS){cache.delete(cache.keys().next().value);stats.evicted++}
   return e;
  }
- // Traverse tile boundaries in order from an area light sample to a point
- // on the floor. A diagonal cannot slip between two touching blockers.
- function clear(e,dx,dy,ox=0,oy=0){
+ // The first opaque surface can receive light. Never continue through it.
+ // Sample the exposed edge of the sconce's wall row so a ray running along
+ // the brickwork doesn't start inside the wall or cut through its neighbour.
+ function clear(e,dx,dy,receiver=-1,ox=0,oy=0){
   stats.rays++;
-  const {size,blocked}=e;
+  const {size,blocked,sconce}=e;
   let i=(size*size)>>1;
+  if(sconce){
+   if(receiver>=0&&Math.abs(dy)<.5)dy=.5;
+   i+=size;
+   oy=e.offsetY+Math.abs(oy);
+  }
   const vx=dx-ox,vy=dy-oy,sx=vx>0?1:-1,sy=vy>0?size:-size;
   const stepx=1/Math.abs(vx),stepy=1/Math.abs(vy);
-  let tx=(.5-sx*ox)*stepx,ty=(.5-Math.sign(sy)*oy)*stepy;
+  let tx=(.5-sx*ox)*stepx,ty=(.5-Math.sign(sy)*(sconce?oy-1:oy))*stepy;
   while(tx<1||ty<1){
    if(Math.abs(tx-ty)<1e-8){
     if(blocked[i+sx]&&blocked[i+sy])return 0;
     i+=sx+sy;tx+=stepx;ty+=stepy;
    }else if(tx<ty){i+=sx;tx+=stepx}
    else{i+=sy;ty+=stepy}
-   if(blocked[i])return 0;
+   if(blocked[i])return +(i===receiver);
   }
   return 1;
  }
@@ -124,18 +131,18 @@
   return e.diffuse[i]=out;
  }
  // Cache the radial energy and the fraction reaching each subpixel. New
- // floor tiles are sampled only when they actually enter the visible area.
+ // tiles are sampled only when they actually enter the visible area.
  function tile(e,i,x,y){
   if(e.tiles[i])return e.tiles[i];
-  const out=new Uint8Array(N*N*2);
+  const out=new Uint8Array(N*N*2),receiver=e.blocked[i]?i:-1;
   for(let row=0,k=0;row<N;row++)for(let col=0;col<N;col++,k+=2){
    const dx=x+(col+.5)/N-.5,dy=y+(row+.5)/N-.5,d=Math.sqrt(dx*dx+dy*dy);
    if(d>=e.radius)continue;
    const ox=-dy*.16/d,oy=dx*.16/d;
    out[k]=Math.round(255*(1-d/e.radius));
-   let samples=clear(e,dx,dy)+clear(e,dx,dy,ox,oy)+clear(e,dx,dy,-ox,-oy);
+   let samples=clear(e,dx,dy,receiver)+clear(e,dx,dy,receiver,ox,oy)+clear(e,dx,dy,receiver,-ox,-oy);
    if(samples===1||samples===2){
-    samples+=clear(e,dx,dy,ox/2,oy/2)+clear(e,dx,dy,-ox/2,-oy/2);
+    samples+=clear(e,dx,dy,receiver,ox/2,oy/2)+clear(e,dx,dy,receiver,-ox/2,-oy/2);
     out[k+1]=51*samples;
    }else out[k+1]=85*samples;
   }
@@ -178,7 +185,12 @@
   const entries=[];
   for(const [key,l] of active){
    const radius=Math.min(MAX_RADIUS,Math.max(1,l.brightness));
-   const e=getLight(key,Math.round(l.x),Math.round(l.y),radius);
+   const x=Math.round(l.x),y=Math.round(l.y);
+   // KDTorch draws one cell above its effect tile. Other emitters (including
+   // projectiles and mod lights) retain their own world-space origins.
+   const sconce=l.y_orig===y+1&&solid(x,y);
+   if(sconce&&solid(x,y+1))continue;
+   const e=getLight(key,x,y,radius,sconce);
    if(mode==='path')bounce(e);
    entries.push({e,color:l.color??0xfffafa});
   }
@@ -189,13 +201,13 @@
  function silhouettes(e,view){
   const list=[];
   for(let j=0;j<casters.length;j+=2){
-   const x=casters[j]-e.lightX,y=casters[j+1]+.24-e.lightY,d=Math.sqrt(x*x+y*y);
+   const x=casters[j]-e.lightX,y=casters[j+1]+.24-e.lightY,d=Math.hypot(x,y-e.offsetY);
    const tx=Math.round(x),ty=Math.round(y),wx=e.lightX+tx,wy=e.lightY+ty;
    if(!(d>.45&&d<e.radius&&wx>=view.x&&wx<view.right&&wy>=view.y&&wy<view.bottom&&visible(wx,wy)))continue;
    const i=(e.size*e.size>>1)+tx+ty*e.size;
    if(e.blocked[i])continue;
    const p=Math.floor((x-tx+.5)*N)+N*Math.floor((y-ty+.5)*N);
-   if(tile(e,i,tx,ty)[2*p+1])list.push({x,y,ux:x/d,uy:y/d,length:Math.min(2.4,.6+.36*d)});
+   if(tile(e,i,tx,ty)[2*p+1])list.push({x,y,ux:x/d,uy:(y-e.offsetY)/d,length:Math.min(2.4,.6+.36*d)});
   }
   return list;
  }
@@ -206,10 +218,11 @@
   for(let y=Math.max(view.y,originY);y<Math.min(view.bottom,originY+size);y++)
    for(let x=Math.max(view.x,originX);x<Math.min(view.right,originX+size);x++){
     const i=x-originX+(y-originY)*size;
-    if(!visible(x,y)||e.blocked[i])continue;
+    if(!visible(x,y))continue;
+    const wall=e.blocked[i];
     const dx=x-lightX,dy=y-lightY;
     if(dx*dx+dy*dy>(e.radius+.71)**2)continue;
-    const pixels=tile(e,i,dx,dy),bouncePixels=mode==='path'?diffuse(e,i):null;
+    const pixels=tile(e,i,dx,dy),bouncePixels=!wall&&mode==='path'?diffuse(e,i):null;
     const start=((x-view.x)+(y-view.y)*w)*N;
     for(let row=0,k=0;row<N;row++)for(let col=0;col<N;col++,k+=2){
      if(!pixels[k])continue;
@@ -227,9 +240,11 @@
       }
      }
      const indirect=bouncePixels?bouncePixels[k>>1]*.001:0;
-     const direct=weight*lit,glow=direct*.045+indirect*1.8;
+     // Fade the warm surface reflection into KD's existing ambient light.
+     const direct=weight*lit;
+     const glow=wall?direct*(.045+.18*weight**3):direct*.045+indirect*1.8;
      energy[idx]+=direct+indirect*3;
-     energy[idx+1]+=weight-direct;
+     if(!wall)energy[idx+1]+=weight-direct;
      energy[idx+2]+=glow*red;
      energy[idx+3]+=glow*green;
      energy[idx+4]+=glow*blue;
