@@ -161,8 +161,8 @@
   return h>>>0;
  }
  const update=UpdateModels,draw=DrawCharacterModels;
- // The second draw implementation wraps only the player's portrait in KDPlay.
- if(fingerprint(update)!==2220308791||![3810710136,2143224310].includes(fingerprint(draw)))return;
+ // Stock, then the two KDPlay portrait wrappers (including the animated mesh guard).
+ if(fingerprint(update)!==2220308791||![3810710136,2143224310,40368549].includes(fingerprint(draw)))return;
  const fresh=new WeakMap(),saved=new WeakMap();
  const stats={hits:0,misses:0,invalidations:0,maskTouches:0,filtersKept:0};
  globalThis.KDModelReuseStats=()=>({...stats});

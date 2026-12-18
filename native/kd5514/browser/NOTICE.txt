@@ -1,0 +1,10 @@
+Rusted Kinks Browser for Kinky Dungeon 5.5.14
+Copyright 2026 Rusted Kinks contributors. Independent community patch for Kinky Dungeon by Ada18980.
+
+The patch includes modifications to portions of Kinky Dungeon under the Mozilla Public License 2.0.
+The JavaScript is supplied in source form. Files marked MPL-2.0 are covered by that license.
+Other original Rusted Kinks code is MIT licensed. The embedded pathfinding queue is MIT licensed.
+Matching Rust source is included in path.rs. Build with rustc --target wasm32-unknown-unknown
+--crate-type cdylib -C opt-level=3 -C strip=symbols -C link-arg=-zstack-size=65536 path.rs -o path.wasm.
+
+No game installation or artwork is included.

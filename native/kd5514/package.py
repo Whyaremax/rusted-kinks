@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Package the prebuilt Windows or Linux overlay. No game installation is read."""
+"""Package the Windows or Linux overlay, or the browser mod and launcher."""
 import argparse, hashlib, base64, json, subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--browser', action='store_true', help='build the browser Mods ZIP and localhost launcher')
 parser.add_argument('--edge', action='store_true', help='write the rolling experimental build under edge/')
 parser.add_argument('--linux', action='store_true',
                     help='package vulkan/build/kdvk.node instead of the Windows DX11 build')
@@ -15,6 +16,21 @@ linux = args.linux
 base = Path(__file__).resolve().parent
 root = base.parents[1]
 source = base / 'overlay' / 'app'
+def path_wasm():
+    wasm = base / 'dist' / 'path.wasm'
+    wasm.parent.mkdir(exist_ok=True)
+    subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib',
+                    '-C', 'opt-level=3', '-C', 'strip=symbols', '-C', 'link-arg=-zstack-size=65536',
+                    str(base / 'path.rs'), '-o', str(wasm)], check=True)
+    return base64.b64encode(wasm.read_bytes())
+
+if args.browser:
+    if linux or args.compact:
+        parser.error('--browser is a separate source distribution')
+    from browser.pack import build
+    build(base, root / 'edge' if args.edge else base / 'dist', path_wasm(), args.edge)
+    raise SystemExit
+
 files = {n: source / n for n in ('package.json', 'rk5514.html')}
 for name in ('main.cjs', 'bridge.cjs', 'options.cjs', 'archives.cjs','archives.js','loader.cjs', 'page.js', 'settings.js', 'mod-compat.js',
              'game-source.cjs', 'frame-patches.cjs', 'save-queue.cjs', 'texture-pool.js', 'atlas-lifetime.js',
@@ -68,14 +84,9 @@ else:
     pe = int.from_bytes(binary[60:64], 'little')
     if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
         raise ValueError('Expected a Windows x64 native module')
-wasm = base / 'dist' / 'path.wasm'
-wasm.parent.mkdir(exist_ok=True)
-subprocess.run(['rustc', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib',
-                '-C', 'opt-level=3', '-C', 'strip=symbols', '-C', 'link-arg=-zstack-size=65536',
-                str(base / 'path.rs'), '-o', str(wasm)], check=True)
 turns = 'resources/app/rusted-kinks/kd5514-turns.js'
 assert payload[turns].count(b'__RK_PATH_WASM__') == 1
-payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', base64.b64encode(wasm.read_bytes()))
+payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', path_wasm())
 if args.compact:
     scripts = {name: data.decode('utf-8') for name, data in payload.items() if name.endswith('.js')}
     result = subprocess.run(['node', str(base / 'compact.cjs')], check=True, capture_output=True,

@@ -1,6 +1,6 @@
 # rusted kinks
 
-performance patch for kinky dungeon 5.5.14 on windows x64 and linux x64 (experimental).
+performance patch for kinky dungeon 5.5.14 on windows x64, linux x64 and web browsers. linux and browser support are experimental.
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
@@ -10,7 +10,15 @@ if you remember kd hybrid, same project. i renamed it to rusted kinks and phased
 
 **[Download edge for Windows x64](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Windows-x64.zip)** · The latest experimental build for KD 5.5.14. This link follows the latest push to `edge`.
 
-## how to install
+**[Browser mod ZIP](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Browser.zip)** · [Local browser launcher](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Browser-Launcher.zip) · [Browser instructions](native/kd5514/browser/README.md)
+
+## browser install
+
+keep the browser mod zipped and load it from the game's Mods screen. enable Auto Load Mods before importing if you want it to stick after a reload. settings are under Mod Configuration → Rusted Kinks. the browser version uses pixi and webgl.
+
+if you want to run your installed copy in a browser, use the local launcher instead. it uses separate browser saves.
+
+## desktop install
 
 close kd. open the zip and drag the `resources` folder into the folder where `KinkyDungeon.exe` is. windows will replace the files and start kd like usual. just click on override if it ask you duplicate file (should be expected)
 
@@ -107,6 +115,10 @@ this turns off native aa and pixi canvas aa while on battery saver. pixi also as
 ## building it yourself
 
 [linux build instructions](native/kd5514/vulkan/README.md)
+
+for the two browser zips, run `python native/kd5514/package.py --browser --edge` from the repository root with node 24 and rust 1.88 (`wasm32-unknown-unknown` target) on your path. both files go in `edge/`. the build doesn't need a game install.
+
+to run the browser tests, extract the launcher and set `RK_WEB_KIT` to its directory and `KD_GAME_JS` to your 5.5.14 `resources/app/out/main.js`. run `node --test native/kd5514/browser.test.cjs`. for the chrome smoke test, install playwright, set `RK_BROWSER_GAME` to the game folder and run `node native/kd5514/browser/smoke.cjs zip`. use `manual` for default game settings or `launcher` for the local server.
 
 the windows patch is in [native/kd5514](native/kd5514). run `Build.cmd` there, then `py package.py` to make the zip in `dist`. for the wasm part you also need rust 1.88 with the wasm32-unknown-unknown target. the build script expects visual studio 2022 community with the c++ tools and node 22.2.0 headers in the node-gyp cache.
 
