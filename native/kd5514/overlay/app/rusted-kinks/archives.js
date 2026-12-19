@@ -44,10 +44,31 @@ const RKArchives=(()=>{
   }
  }catch{}
  const directories=new WeakMap();
+ // KD publishes one directory in KDAllModFiles and requests another to load
+ // scripts. Keep zip.js's original entries private, including their metadata.
+ function freshDirectory(entries){
+  const fields=[],values=[];
+  const copies=entries.map(entry=>{
+   const descriptors=Object.getOwnPropertyDescriptors(entry);
+   for(const key of Reflect.ownKeys(descriptors)){
+    const field=descriptors[key];
+    if(field.value!==null&&typeof field.value==='object'){
+     fields.push(field);
+     values.push(field.value);
+    }
+   }
+   return {prototype:Object.getPrototypeOf(entry),descriptors};
+  });
+  // Raw names and extra fields can share one central directory buffer.
+  // Copy it once per lookup. Leave zip.js's getData closure on its reader.
+  const metadata=structuredClone(values);
+  fields.forEach((field,i)=>{field.value=metadata[i]});
+  return copies.map(({prototype,descriptors})=>Object.create(prototype,descriptors));
+ }
  return {
   directory(file,open){
    if(!directories.has(file))directories.set(file,open().catch(e=>{directories.delete(file);throw e}));
-   return directories.get(file);
+   return directories.get(file).then(freshDirectory);
   },
   async files(legacy){
    try{
