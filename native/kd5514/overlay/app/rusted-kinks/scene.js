@@ -1213,6 +1213,9 @@ function upload(b){
  const worker=image&&!b.exact&&!/displacement/i.test(b.resource.src)&&!b.region&&!b.page&&source.complete&&source.naturalWidth===w&&source.naturalHeight===h&&
   w*h>=262144&&/\.png(?:[?#]|$)/i.test(b.resource.src);
  const header=b.page?[10,b.id,b.x,b.y,w,h]:[kd11Output.bc7&&(!image||b.exact||/displacement/i.test(b.resource.src))?13:1,b.id,w,h];
+ // The native device can outlive a page reload and retain a non-atlas texture at this ID.
+ // Retire it before the first patch only. Subsequent patches share the same pixels.
+ if(b.page&&!b.page.sent)header.unshift(2,b.id);
  if(b.mipLevel){
   mipStats.uploads++;mipStats.bytes+=4*w*h;mipStats.sourceBytes+=4*b.region[2]*b.region[3];
   if(!b.retired&&!b.sent)mipStats.residentBytes+=4*w*h;

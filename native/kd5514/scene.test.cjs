@@ -250,6 +250,12 @@ test('packed sprites share GPU pages and respond to edits, resizing and eviction
  const load=(t,size=60)=>lab.packedFrame(t,sheet,size,0,0,size);
  const old=load(a),neighbor=load(b);
  assert.equal(old.page,neighbor.page);
+ const first=lab.upload(old);
+ assert.deepEqual([...first.header],[2,old.id,10,old.id,old.x,old.y,old.realWidth,old.realHeight]);
+ assert.equal(first.size,32+4*old.realWidth*old.realHeight);
+ old.page.sent=true;
+ assert.deepEqual([...lab.upload(neighbor).header],[10,old.id,neighbor.x,neighbor.y,neighbor.realWidth,neighbor.realHeight]);
+ assert.equal(lab.upload(old).header[0],10);
  assert(old.x+old.realWidth<=neighbor.x||old.y+old.realHeight<=neighbor.y);
  assert.equal(load(a),old);lab.uploads.clear();
  sheet.update();assert.equal(load(a),old);assert.equal(lab.queued.length,1);
