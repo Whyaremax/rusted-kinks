@@ -1301,15 +1301,43 @@ kd11Output.onRefresh?.(invalidate);
 for(const event of ['resize','focus','pageshow'])addEventListener(event,invalidate);
 document.addEventListener?.('visibilitychange',invalidate);
 let lastBounds='';
+// The native child window covers Chromium regardless of CSS z-index.
+// Reserve panel rectangles, including labels, drag handles and tooltips.
+const domControls='input,textarea,select,button,dialog[open],.custom-select,.select-items,.kd-hybrid-compatibility-dialog,#kt-connection-dialog,#kt-host-dialog,#kt-panel,#rk-frame-meter,[role=dialog],[data-rk-overlay]';
+function overlayBounds(view,r,d,a){
+ function visit(el){
+  if(el===view||el.id==='MainCanvas'||a.length>=4096||/^(SCRIPT|STYLE|LINK|META|TEMPLATE)$/.test(el.tagName))return;
+  const style=getComputedStyle(el);
+  if(style.display==='none'||style.opacity==='0'||style.contentVisibility==='hidden')return;
+  const control=el.matches(domControls);
+  const positioned=style.position==='fixed'||style.position==='absolute'||style.position==='sticky'||Number(style.zIndex)>0;
+  if((control||positioned)&&style.visibility==='visible'&&!el.contains(view)&&
+     (el.tagName!=='CANVAS'||control||Number(style.zIndex)>0)){
+   const b=el.getBoundingClientRect();
+   // A transparent layout wrapper can span the whole game. Recurse into
+   // its interactive children instead of blanking the entire viewport.
+   const clear=style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.backgroundImage==='none';
+   const wrapper=clear&&!control&&(el.childElementCount||!el.textContent?.trim())&&
+    !el.matches('img,svg,canvas,iframe,video')&&style.boxShadow==='none'&&style.borderStyle==='none';
+   if(!wrapper&&b.width>0&&b.height>0){
+    const left=Math.max(0,Math.floor((b.left-r.x)*d)),top=Math.max(0,Math.floor((b.top-r.y)*d));
+    const right=Math.min(Math.ceil(a[2]),Math.ceil((b.right-r.x)*d));
+    const bottom=Math.min(Math.ceil(a[3]),Math.ceil((b.bottom-r.y)*d));
+    if(right>left&&bottom>top)a.push(left,top,right,bottom);
+    // Skip large panel subtrees. A custom select can extend past its box.
+    if(!el.matches('.custom-select'))return;
+   }
+  }
+  for(const child of el.children)visit(child);
+ }
+ for(const el of document.body?.children||[])visit(el);
+}
 function bounds(view){
  const d=devicePixelRatio,r=view.getBoundingClientRect(),a=[r.x*d,r.y*d,r.width*d,r.height*d];
  // A child HWND sits above Chromium even when the DOM backdrop has a high
  // z-index. Cut out the whole report, including its dimmed background.
  if(document.getElementById('kinky-dungeon-crash-report'))a.push(0,0,Math.ceil(a[2]),Math.ceil(a[3]));
- else for(const el of document.querySelectorAll('input, textarea, select, button, dialog[open], .custom-select, .kd-hybrid-compatibility-dialog, #kt-connection-dialog, #kt-host-dialog, #kt-panel, #rk-frame-meter, [role=dialog]')){
-  const b=el.getBoundingClientRect();
-  if(b.width&&b.height&&getComputedStyle(el).visibility!=='hidden')a.push((b.left-r.x)*d,(b.top-r.y)*d,(b.right-r.x)*d,(b.bottom-r.y)*d);
- }
+ else overlayBounds(view,r,d,a);
  const key=a.join(',');if(key!==lastBounds){lastBounds=key;refresh=true;kd11Output.bounds(a.map(Math.round))}
 }
 // Pixi extract is synchronous. Native frames are queued asynchronously,
@@ -1461,10 +1489,20 @@ class Renderer{
   // removes it directly, so its visibility must not depend on another draw.
   if(typeof MutationObserver==='function'&&document.body){
    const changed=nodes=>Array.prototype.some.call(nodes,n=>n.id==='kinky-dungeon-crash-report');
+   let scheduled=false;
+   const queueBounds=()=>{
+    if(scheduled)return;
+    scheduled=true;
+    requestAnimationFrame(()=>{scheduled=false;bounds(view)});
+   };
    this.modalObserver=new MutationObserver(records=>{
-    if(records.some(r=>changed(r.addedNodes)||changed(r.removedNodes)))bounds(view);
+    if(records.some(r=>r.type!=='attributes'&&(changed(r.addedNodes)||changed(r.removedNodes))))bounds(view);
+    else if(records.some(r=>r.target&&r.target!==view))queueBounds();
    });
-   this.modalObserver.observe(document.body,{childList:true});
+   this.modalObserver.observe(document.body,{childList:true,subtree:true,attributes:true,
+    attributeFilter:['style','class','hidden','open','data-rk-overlay']});
+   document.addEventListener?.('scroll',queueBounds,true);
+   addEventListener('resize',queueBounds);
   }
   this.view=view;this.resolution=opts.resolution;this.screen=new Rectangle(0,0,2000,1000);
   this.extract={canvas:t=>{

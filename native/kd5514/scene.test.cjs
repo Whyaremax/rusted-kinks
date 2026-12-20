@@ -163,6 +163,38 @@ test('the native window yields to the crash report and returns even with no new 
  open=false;change([{addedNodes:[],removedNodes:[report]}]);
  assert.deepEqual(updates,[[0,0,1000,500,0,0,1000,500],[0,0,1000,500]]);
 });
+test('native bounds follow mod panels and tooltips without cutting out transparent layout roots',()=>{
+ const {box,lab}=runtime(),updates=[],frames=[];
+ const view={getBoundingClientRect:()=>({x:10,y:20,width:800,height:400})};
+ function node(tagName,left,top,width,height,style={},children=[]){
+  return {tagName,children,childElementCount:children.length,
+   style:{position:'fixed',visibility:'visible',backgroundColor:'#111',...style},
+   matches:s=>s.includes(tagName.toLowerCase()),contains:()=>false,
+   getBoundingClientRect:()=>({left,top,width,height,right:left+width,bottom:top+height})};
+ }
+ const child=node('BUTTON',40,45,60,20);
+ const panel=node('DIV',30.3,40.2,200,120,{},[child]);
+ const tip=node('DIV',770,390,100,50,{pointerEvents:'none',display:'none'});
+ const wrapper=node('DIV',0,0,1000,800,{backgroundColor:'rgba(0, 0, 0, 0)',backgroundImage:'none',
+  boxShadow:'none',borderStyle:'none'},[panel,tip]);
+ let notify;
+ box.document.body={children:[view,{id:'MainCanvas'},wrapper]};
+ box.document.getElementById=()=>null;
+ box.devicePixelRatio=1.25;
+ box.getComputedStyle=el=>el.style;
+ box.kd11Output.bounds=rect=>updates.push(Array.from(rect));
+ box.MutationObserver=class{constructor(fn){notify=fn}observe(){}};
+ box.requestAnimationFrame=fn=>frames.push(fn);
+ new lab.Renderer(view,{width:2000,height:1000,resolution:1});
+ const update=()=>notify([{type:'attributes',target:panel}]);
+ update();update();assert.equal(frames.length,1);frames.shift()();
+ assert.deepEqual(updates.at(-1),[13,25,1000,500,25,25,276,176]);
+ panel.style.display='none';tip.style.display='block';update();frames.shift()();
+ assert.deepEqual(updates.at(-1),[13,25,1000,500,950,462,1000,500]);
+ wrapper.style.opacity='0';update();frames.shift()();
+ assert.deepEqual(updates.at(-1),[13,25,1000,500]);
+ update();frames.shift()();assert.equal(updates.length,3);
+});
 test('fractional refresh periods keep the requested rate at common panel refresh rates',()=>{
  const {Ticker}=runtime();
  for(const hz of [60,75,90,120,144,165,240])for(const cap of [15,30,60]){
