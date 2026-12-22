@@ -5,7 +5,7 @@ const {readFileSync}=require('node:fs');
 const {createHash}=require('node:crypto');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
-const {defaults,effective,preferences,page,validate}=require('./options.cjs');
+const {defaults,effective,preferences,page,validate,isNative}=require('./options.cjs');
 
 const root=app.getAppPath();
 const supported=new Set([
@@ -21,10 +21,10 @@ function install(){
  const bundle=createHash('sha256').update(script).digest('hex');
  if(!supported.has(bundle))return;
  const prefs=preferences(app.getPath('userData'));
- const nativeBackend=linux?'vulkan':'dx11';
- const available=value=>linux?{...value,renderer:value.renderer==='on12'?'pixi':value.renderer,
+ const available=value=>linux?{...value,renderer:value.renderer==='on12'?'pixi':isNative(value.renderer)?'native':'pixi',
   portraits:false}:value.samples===64?{...value,samples:32}:value;
  const requested=available(prefs.read()),running=effective(requested);
+ const nativeBackend=linux||requested.renderer==='vulkan'?'vulkan':requested.renderer==='dx12'?'dx12':'dx11';
  const html=readFileSync(path.join(root,'index.html'),'utf8');
  page(html,running);
  const url=pathToFileURL(path.join(root,'rk5514.html')).href;
@@ -45,7 +45,7 @@ function install(){
  }
  if(linux){
   // Vulkan presents into an X11 child. Leave Pixi's normal Wayland path alone.
-  if(running.renderer==='native'){
+  if(isNative(running.renderer)){
    if(process.env.DISPLAY){
     app.commandLine.removeSwitch('ozone-platform');
     app.commandLine.appendSwitch('ozone-platform','x11');
@@ -62,9 +62,9 @@ function install(){
  }
  // The native child window presents the game itself. Only Chromium's
  // surrounding page needs software composition. Leave WebGL available.
- if(!linux&&running.renderer==='native'&&running.leanUI)
+ if(!linux&&isNative(running.renderer)&&running.leanUI)
   app.commandLine.appendSwitch('disable-gpu-compositing');
- const streaming=running.renderer==='native'&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
+ const streaming=isNative(running.renderer)&&process.env.RK_STREAM!=='0'&&typeof require('electron').protocol.handle==='function';
  const assets=streaming?require('./archives.cjs'):null;
  const sourcePage=typeof require('electron').protocol.handle==='function'?
   require('./game-source.cjs')(bundle,assets,script,running.profile==='battery'):html=>html;
@@ -78,8 +78,8 @@ function install(){
  ipcMain.on('rk-start',(e)=>{
   try{
    check(e);
-   e.returnValue={stream:streaming&&running.renderer==='native',requested,running,nativeBackend,info,
-    page:sourcePage(page(html,running),running.renderer==='native')};
+   e.returnValue={stream:streaming&&isNative(running.renderer),requested,running,nativeBackend,windows:!linux,info,
+    page:sourcePage(page(html,running),isNative(running.renderer))};
   }catch(err){e.returnValue=null;console.error(err)}
  });
  ipcMain.handle('rk-options',(e,value)=>{check(e);return prefs.save(available(validate(value)))});
@@ -110,7 +110,7 @@ function install(){
   win.loadFile=(file,opts)=>{
    if(file!=='index.html'||active)return load(file,opts);
    active=true;
-   if(running.renderer==='native'){
+   if(isNative(running.renderer)){
     try{
      const scale=running.profile==='desktop'?2:1;
      const grid=typeof running.samples==='string'?Number(running.samples.slice(2)):1;
@@ -127,7 +127,8 @@ function install(){
      args.writeUInt32LE(Number(grid===1&&running.portraits),20);
      if(args.length>=32)args.writeUInt32LE(grid,28);
      if(running.bc7)args.writeUInt32LE(1,32);
-     dx=linux?require('./kdvk.node'):require('./kd11-aa.node');
+     dx=nativeBackend==='vulkan'?require('./kdvk.node'):
+        nativeBackend==='dx12'?require('./kd12.node'):require('./kd11-aa.node');
      try{info=dx(0,args)}catch(err){
       if(running.samples===1&&!running.bc7)throw err;
       // A driver can reject an allocation after the initial budget check.

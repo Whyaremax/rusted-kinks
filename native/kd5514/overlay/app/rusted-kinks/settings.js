@@ -8,13 +8,15 @@
  const turnHelp="Only update game inside your view, helps with each turn's delay. Maybe break some mods in the process.".split('. ');
  let turnsApplied=false;
  let lightingApplied=false;
- const vulkan=api.nativeBackend==='vulkan';
+ const vulkan=!api.windows&&api.nativeBackend==='vulkan';
  const renderers=vulkan?{pixi:'PixiJS',native:'Native Vulkan'}:
-  {pixi:'PixiJS / DX11',native:'Native DX11',on12:'PixiJS / 11 on 12'};
+  {pixi:'PixiJS / DX11',native:'Native DX11',on12:'PixiJS / 11 on 12',dx12:'Native DX12',vulkan:'Native Vulkan'};
  const profiles={desktop:'Desktop',laptop:'Laptop',battery:'Battery saver'};
  const rates={laptop:[60,30],battery:[30,10]};
  let saving=false,failed=false;
- const enabled=()=>settings.renderer==='native';
+ const native=v=>['native','dx12','vulkan'].includes(v);
+ const enabled=()=>native(settings.renderer);
+ const dx11=()=>!vulkan&&settings.renderer==='native';
  const battery=()=>settings.profile==='battery';
  const caps=api.info;
  const actual=caps?.grid>1?'ss'+caps.grid:(caps?.samples||1);
@@ -35,6 +37,7 @@
   if(!caps?.maxSide)return list;
   for(const n of [2,4,8,16,32,64])
    if((caps.msaaMask&n)&&bytes(n,profile)<=caps.aaBytes)list.push(n);
+  if(settings.renderer==='dx12')return list;
   for(let n=2;n<=32&&n*width(profile)<=caps.maxSide&&bytes('ss'+n,profile)<=caps.aaBytes;n++)
    list.push('ss'+n);
   return list;
@@ -45,14 +48,14 @@
  function status(){
   if(failed)return 'Could not save. Try again.';
   if(saving)return 'Saving settings...';
-  if(api.requested.renderer==='native'&&active.renderer==='pixi'&&enabled())
-   return (vulkan?'Vulkan':'DX11')+' unavailable. Using PixiJS.';
+  if(native(api.requested.renderer)&&active.renderer==='pixi'&&enabled())
+   return renderers[api.requested.renderer]+' unavailable. Using PixiJS.';
   if(pending())return 'Saved. Restart KD to apply.';
   if(turnsApplied)return 'Saved. Applies on your next turn.';
   if(lightingApplied)return 'Lighting updated.';
-  if(active.renderer==='native'&&active.bc7&&!caps?.bc7)return 'BC7 unavailable on this device';
+  if(native(active.renderer)&&active.bc7&&!caps?.bc7)return 'BC7 unavailable on this device';
   if(caps&&(limited||
-     !vulkan&&msaa()&&active.portraits&&!caps.portraitAA))return 'AA limited by device';
+     dx11()&&msaa()&&active.portraits&&!caps.portraitAA))return 'AA limited by device';
   return 'Restart KD after changes';
  }
  function button(key,label,options,format,blocked=()=>false){
@@ -92,10 +95,10 @@
   button('renderer','Renderer',Object.keys(renderers),v=>renderers[v])
  ];
  graphics.push(button('samples','Anti-aliasing',()=>modes(settings.profile),
-  v=>battery()?'Off':enabled()?label(v):'Native only',()=>battery()||!enabled()||!caps?.maxSide));
+  v=>battery()?'Off':settings.renderer==='dx12'&&grid(v)>1?'Off (MSAA only)':enabled()?label(v):'Native only',()=>battery()||!enabled()||!caps?.maxSide||(native(active.renderer)&&active.renderer!==settings.renderer)));
  if(!vulkan)graphics.push(button('portraits','Portrait AA',[true,false],
-  v=>battery()?'Off':grid(settings.samples)>1?'Included':msaa()?(v?'On':'Off'):'Needs MSAA',()=>!msaa()));
- const unsupported=()=>active.renderer==='native'&&!caps?.bc7Supported;
+  v=>!dx11()?'DX11 only':battery()?'Off':grid(settings.samples)>1?'Included':msaa()?(v?'On':'Off'):'Needs MSAA',()=>!dx11()||!msaa()));
+ const unsupported=()=>settings.renderer===active.renderer&&native(active.renderer)&&!caps?.bc7Supported;
  graphics.push(button('bc7','BC7 textures',[false,true],
   v=>!enabled()?'Native only':v?'On':unsupported()?'Unavailable':'Off',
   ()=>!enabled()||(!settings.bc7&&unsupported())));
@@ -147,8 +150,8 @@
   if(selected===hybrid){
    const tips={
     pathfindingMode:'How characters choose a route',
-    textureMode:active.renderer==='native'?'Applies only to PixiJS':'Mobile uses smaller textures',
-    adaptiveFramePacing:active.renderer==='native'?'For '+renderers.native+', use Performance':'Limits redraws while idle',
+    textureMode:native(active.renderer)?'Applies only to PixiJS':'Mobile uses smaller textures',
+    adaptiveFramePacing:native(active.renderer)?'For '+renderers[active.renderer]+', use Performance':'Limits redraws while idle',
     modCompatibility:'Review how each mod loads'
    };
    rows.forEach((row,i)=>{if(i<8&&Object.hasOwn(tips,row.refvar)&&!rows[i+8])help(i,tips[row.refvar])});
@@ -156,12 +159,12 @@
    return;
   }
   if(selected==='Graphics'){
-   help(0,!enabled()?'Uses PixiJS for mod compatibility':vulkan?'Requires X11 or XWayland':'Uses DirectX 11');
-   const aa=battery()?1:settings.samples,n=grid(aa);
-   help(1,battery()?'Battery saver turns off AA':!enabled()?'Switch to native for AA':!caps?.maxSide?'Restart to detect GPU limits':
+   help(0,!enabled()?'Uses PixiJS for mod compatibility':vulkan?'Requires X11 or XWayland':settings.renderer==='dx12'?'Direct3D 12 (experimental)':settings.renderer==='vulkan'?'Vulkan (experimental)':'Uses DirectX 11');
+   const aa=battery()||settings.renderer==='dx12'&&grid(settings.samples)>1?1:settings.samples,n=grid(aa);
+   help(1,battery()?'Battery saver turns off AA':!enabled()?'Switch to native for AA':!caps?.maxSide||active.renderer!==settings.renderer?'Restart to detect GPU limits':
     n>1?n+' x '+n+' grid, '+width(settings.profile)*n+' x '+width(settings.profile)*n/2:
-    'Cycles through MSAA then SSAA');
-   if(!vulkan)help(2,battery()?'Your AA choices stay saved':n>1?'SSAA covers the whole scene':'Smooths character layers');
+    settings.renderer==='dx12'?'MSAA only on Native DX12':'Cycles through MSAA then SSAA');
+   if(!vulkan)help(2,!dx11()?'Available with Native DX11':battery()?'Your AA choices stay saved':n>1?'SSAA covers the whole scene':'Smooths character layers');
    const row=vulkan?2:3;
    help(row-.3,'with this setting you may have');
    help(row+.08,'improved vram usage but in exchange,');
@@ -177,7 +180,7 @@
    help(1,'Reduces work between turns');
    DrawTextFitKD(turnHelp[0]+'.',1620,366,650,KDBaseWhite,undefined,23);
    DrawTextFitKD(turnHelp[1],1620,398,650,accent,undefined,23);
-   if(!vulkan)help(3,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native DX11');
+   if(!vulkan)help(3,enabled()?(settings.leanUI?'CPU draws Chromium overlays':'Default Chromium rendering'):'Available with native graphics');
    const rate=rates[settings.profile];
    if(!vulkan){
     help(4,battery()?'10 FPS when idle or in background':rate?'Up to 30 idle, 10-15 in background':

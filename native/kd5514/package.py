@@ -48,15 +48,17 @@ files['rusted-kinks/legal/NOTICE.txt'] = base / 'NOTICE.txt'
 sources = 'rusted-kinks/legal/source/'
 for name in ('path.rs', 'bc7.h', 'texture-storage.h', 'texture-storage.test.cjs'):
     files[sources + name] = base / name
-if linux:
-    vk = base / 'vulkan'
-    files[sources + 'vulkan/Makefile'] = vk / 'Makefile'
-    for file in vk.iterdir():
-        if file.is_file() and file.suffix in {'.hpp', '.cpp', '.vert', '.frag', '.cjs', '.py'}:
-            files[sources + 'vulkan/' + file.name] = file
-else:
-    for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1'):
+vk = base / 'vulkan'
+files[sources + 'vulkan/Makefile'] = vk / 'Makefile'
+for file in vk.iterdir():
+    if file.is_file() and file.suffix in {'.hpp', '.cpp', '.vert', '.frag', '.cjs', '.py'}:
+        files[sources + 'vulkan/' + file.name] = file
+if not linux:
+    for name in ('Build.cmd', 'render.cpp', 'portrait.inl', 'coverage.h', 'Test-TextureStorage.ps1',
+                 'dx12.cpp', 'sprite-shader.h', 'win-pane.hpp'):
         files[sources + name] = base / name
+    for name in ('kd12.node', 'kdvk.node'):
+        files['rusted-kinks/' + name] = base / 'dist' / 'windows' / name
 platform = 'Linux' if linux else 'Windows'
 out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-rc.3-KD-5.5.14-{platform}-x64.zip'
 if args.edge:
@@ -81,9 +83,15 @@ if linux:
     payload[notice] = text.replace(windows, 'The matching source and Makefile for kdvk.node are in source/vulkan/ '
                                    'beside this notice.').encode('utf-8')
 else:
-    pe = int.from_bytes(binary[60:64], 'little')
-    if binary[:2] != b'MZ' or binary[pe:pe+6] != b'PE\x00\x00\x64\x86':
-        raise ValueError('Expected a Windows x64 native module')
+    for name in ('kd11-aa.node', 'kd12.node', 'kdvk.node'):
+        module = payload['resources/app/rusted-kinks/' + name]
+        pe = int.from_bytes(module[60:64], 'little')
+        if module[:2] != b'MZ' or module[pe:pe+6] != b'PE\x00\x00\x64\x86':
+            raise ValueError('Expected a Windows x64 native module ' + name)
+    payload['resources/app/rusted-kinks/legal/NOTICE.txt'] += (
+        b'\nNative DX12 and Windows Vulkan are experimental. Their matching sources are in '
+        b'source/dx12.cpp and source/vulkan/. Build.cmd builds all three renderers with '
+        b'Visual Studio 2022, Node 22.2.0 headers and the Vulkan SDK.\n')
 turns = 'resources/app/rusted-kinks/kd5514-turns.js'
 assert payload[turns].count(b'__RK_PATH_WASM__') == 1
 payload[turns] = payload[turns].replace(b'__RK_PATH_WASM__', path_wasm())

@@ -3,7 +3,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const choices={
  shadows:['off','ray','path'],
- renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16,32,64,...Array.from({length:31},(_,i)=>'ss'+(i+2))],
+ renderer:['pixi','native','on12','dx12','vulkan'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16,32,64,...Array.from({length:31},(_,i)=>'ss'+(i+2))],
  portraits:[true,false],turns:[true,false],aggressiveTurns:[false,true],bc7:[false,true],leanUI:[true,false],
  fps:[60,90,120,144,0],idleFrames:[false,true,'deep']
 };
@@ -18,10 +18,15 @@ function validate(input){
  }
  return out;
 }
+function isNative(renderer){
+ return renderer==='native'||renderer==='dx12'||renderer==='vulkan';
+}
 // Apply overrides to the launch copy only. Keep the selected AA and
 // portrait preferences for when the player switches profiles.
 function effective(requested){
  const running=validate(requested);
+ if(['dx12','vulkan'].includes(running.renderer))running.portraits=false;
+ if(running.renderer==='dx12'&&typeof running.samples==='string')running.samples=1;
  if(running.profile==='battery'){
   running.samples=1;
   running.portraits=false;
@@ -46,7 +51,7 @@ function preferences(dir){
 }
 function page(html,options){
  const {renderer,profile,turns}=validate(options);
- const native=renderer==='native';
+ const native=isNative(renderer);
  const main='<script src="./out/main.js"></script>';
  const pixi='<script src="Game/pixi.min.js"></script>';
  const filters='<script src="Scripts/lib/pixi-filters.js"></script>';
@@ -60,4 +65,4 @@ function page(html,options){
     tag('models')+tag('texture-pool')+tag('atlas-lifetime')+(turns?tag('kd5514-turns'):'')+
     tag('turn-view')+tag('path-light')+tag('shadows')+tag('reports')+tag('settings'));
 }
-module.exports={choices,defaults,validate,effective,preferences,page};
+module.exports={choices,defaults,validate,effective,preferences,page,isNative};

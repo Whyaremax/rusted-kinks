@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// Linux Vulkan renderer for the Rusted Kinks packet stream. The X11 window
+// Vulkan renderer for the Rusted Kinks packet stream. The X11 or Win32 window
 // is optional so the same pipelines can be checked with a headless GPU.
+#ifdef _WIN32
+#include "../win-pane.hpp"
+#define VK_USE_PLATFORM_WIN32_KHR
+#else
 #define VK_USE_PLATFORM_XLIB_KHR
+#endif
 #include <vulkan/vulkan.h>
 #include <node_api.h>
 #include <algorithm>
@@ -155,13 +160,17 @@ class Renderer {
         return i;
     throw runtime_error("No suitable Vulkan memory type");
   }
-  void initDevice(U parent, U width, U height) {
+  void initDevice(uintptr_t parent, U width, U height) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Rusted Kinks";
     app.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     create.pApplicationInfo = &app;
+#ifdef _WIN32
+    const char *exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#else
     const char *exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
+#endif
     graphical = parent != 0;
     if (graphical) {
       create.enabledExtensionCount = 2;
@@ -851,7 +860,7 @@ class Renderer {
   }
 
 public:
-  void init(U parent, U w, U h, U n, U side, bool useBC7) {
+  void init(uintptr_t parent, U w, U h, U n, U side, bool useBC7) {
     bc7 = useBC7;
     ensure(w && h && max(w, h) <= 8192, "Invalid Vulkan resolution");
     initDevice(parent, w, h);
@@ -1116,9 +1125,9 @@ public:
   napi_value stats(napi_env env) {
     napi_value out;
     napi_create_object(env, &out);
-    auto stat = [&](const char *name, double value) {
+    auto stat = [&](const char *name, auto value) {
       napi_value v;
-      napi_create_double(env, value, &v);
+      napi_create_double(env, double(value), &v);
       napi_set_named_property(env, out, name, v);
     };
     stat("frames", frames);
@@ -1159,6 +1168,8 @@ public:
     stat("imageMemory", allocated);
     stat("stagingMemory", staging);
     napi_value name;
+    napi_create_string_utf8(env, "vulkan", NAPI_AUTO_LENGTH, &name);
+    napi_set_named_property(env, out, "backend", name);
     napi_create_string_utf8(env, props.deviceName, NAPI_AUTO_LENGTH, &name);
     napi_set_named_property(env, out, "adapter", name);
     return out;
@@ -1191,11 +1202,17 @@ napi_value dispatch(napi_env env, napi_callback_info info) {
       U init[9]{};
       memcpy(init, data, len);
       U nSamples = init[4] ? init[4] : 1, side = len >= 32 ? init[7] : 1;
-      ensure(!init[1] && !init[5] && !init[6] && init[8] <= 1 && nSamples <= 64 &&
+      uintptr_t parent = init[0];
+#ifdef _WIN32
+      parent |= uintptr_t(init[1]) << 32;
+#else
+      ensure(!init[1], "Invalid XID");
+#endif
+      ensure(!init[5] && !init[6] && init[8] <= 1 && nSamples <= 64 &&
                  !(nSamples & (nSamples - 1)) && side >= 1 && side <= 32 && (side == 1 || nSamples == 1),
-             "Invalid XID or unsupported Vulkan AA");
+             "Unsupported Vulkan AA");
       e = make_unique<Renderer>();
-      e->init(init[0], init[2], init[3], nSamples, side, init[8] != 0);
+      e->init(parent, init[2], init[3], nSamples, side, init[8] != 0);
     }
     ensure(bool(e), "Vulkan renderer has not started");
     switch (op) {

@@ -309,3 +309,27 @@ test('low memory UI preserves older preferences and can be toggled for DX11',asy
  const pixi=menu();pixi.select('Performance');assert(pixi.row('leanUI').block());
  const linux=menu(current,{nativeBackend:'vulkan'});linux.select('Performance');assert(!linux.row('leanUI'));
 });
+
+test('Windows switches among all five renderers without overwriting DX11 preferences',async()=>{
+ const m=menu(defaults,{windows:true,nativeBackend:'dx11'});
+ for(const renderer of ['native','on12','dx12','vulkan','pixi']){
+  await m.click('renderer');assert.equal(m.saved.renderer,renderer);
+  assert.equal(m.saved.portraits,true);
+ }
+ for(const renderer of ['dx12','vulkan']){
+  const requested={...defaults,renderer,samples:'ss2'};
+  const running=effective(requested);
+  assert.equal(running.portraits,false);assert.equal(requested.portraits,true);
+  assert.equal(running.samples,renderer==='dx12'?1:'ss2');
+  const active=menu(running,{requested,windows:true,nativeBackend:renderer,
+   info:{samples:1,grid:renderer==='dx12'?1:2,msaaMask:7,maxSide:16384,aaBytes:2**30}});
+  assert.match(active.row('renderer').name,renderer==='dx12'?/Native DX12/:/Native Vulkan/);
+  assert(active.row('portraits').block());
+  active.select('Performance');assert(!active.row('idleFrames').block());
+  assert(active.row('meter').block());
+  active.select('Graphics');
+  if(renderer==='dx12'){
+   for(const n of [1,2,4,1]){await active.click('samples');assert.equal(active.saved.samples,n)}
+  }
+ }
+});

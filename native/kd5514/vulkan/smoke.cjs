@@ -112,6 +112,16 @@ try {
     assert.equal(dx(5).textureBytes, beforeLayer.textureBytes);
     assert.equal(dx(5).compactBytes, 0);
 
+    // Only draw in the offset part of the original canvas. A viewport
+    // shrunk to the backing store would move or shrink the green patch.
+    send([8, 5, 64, 64, 64, 64, 1, 16, 16, 16, 32],
+         [12, 2, 8, 16, 16, 32, 48, ...whiteTint], [9],
+         screen(1), whole(1), plane(0, 64), [2, 5, 6]);
+    const cropped = capture();
+    check(cropped, 17, 17, green, 'offset viewport top left');
+    check(cropped, 30, 46, green, 'offset viewport bottom right');
+    check(cropped, 32, 30, red, 'offset viewport outside');
+
     const beforeBatch = dx(5);
     send(screen(1), whole(2), whole(2), whole(2), [6]);
     const resolve = grid > 1 ? 1 : 0;

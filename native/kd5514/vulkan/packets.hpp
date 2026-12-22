@@ -15,7 +15,7 @@ template <class R> void decode(R &r, const float *data, std::size_t count) {
   std::size_t at = 0;
   auto check = [&](bool ok, const char *reason) {
     if (!ok)
-      throw std::runtime_error(std::string("Vulkan packet at word ") + std::to_string(at) + ": " + reason);
+      throw std::runtime_error(std::string("Graphics packet at word ") + std::to_string(at) + ": " + reason);
   };
   check(data && count && count <= (128u << 20) / sizeof(float), "invalid packet length");
   auto take = [&](std::size_t n) {

@@ -12,7 +12,7 @@ const html=['Game/pixi.min.js','Scripts/lib/pixi-filters.js','./out/main.js']
 const bundle='2142f55f0d58cbeb9136a061cdb76e7b856a7eb6716d10643b9ab97061267bab';
 
 async function launch({platform='linux',display=':1',renderer='native',profile='desktop',
-                       fail=false,xid=1024,bc7=false,leanUI=true,samples=16,source=false}={}){
+                       fail=false,missing=false,xid=1024,bc7=false,leanUI=true,samples=16,source=false}={}){
  const root=path.dirname(dir),calls=[],addons=[],switches={},preloads=[],api={};
  const prefs={read:()=>({...options.defaults,renderer,profile,samples,bc7,leanUI}),save:x=>x};
  const app=Object.assign(new EventEmitter(),{
@@ -53,6 +53,7 @@ async function launch({platform='linux',display=':1',renderer='native',profile='
   if(key==='../electron.js')return {};
   if(key.endsWith('.node')){
    addons.push(key);
+   if(missing)throw Error('Unavailable driver or module');
    return (op,bytes)=>{
     calls.push([op,bytes&&Buffer.from(bytes)]);
     if(op===0&&fail&&(platform==='linux'||bytes.readUInt32LE(16)!==1))throw Error('unavailable');
@@ -169,4 +170,34 @@ test('software composition is scoped to native Windows and can be disabled',asyn
  const {switches}=await launch({platform:'win32'});
  assert(Object.hasOwn(switches,'disable-gpu-compositing'));
  assert(!Object.hasOwn(switches,'disable-gpu'));
+});
+
+test('Windows DX12 and Vulkan load their own addon and keep the full HWND',async()=>{
+ for(const [renderer,addon] of [['dx12','./kd12.node'],['vulkan','./kdvk.node']]){
+  const {calls,addons,switches,rustedGraphics:g,kd11Output:out}=await launch({platform:'win32',renderer,samples:4,bc7:true});
+  assert.equal(g.windows,true);assert.equal(g.nativeBackend,renderer);
+  assert.equal(g.running.renderer,renderer);
+  assert.equal(g.requested.portraits,true);assert.equal(g.running.portraits,false);
+  assert.equal(g.running.samples,4);
+  assert.deepEqual(addons,[addon]);
+  assert.equal(switches['use-angle'],'d3d11');
+  assert.deepEqual([0,4,8,12,16,20,28,32].map(i=>calls[0][1].readUInt32LE(i)),[1024,1234,4000,2000,4,0,1,1]);
+  assert(g.page.includes('rusted-kinks/scene.js')&&!g.page.includes('pixi.min.js'));
+  assert.equal(out.fps,60);assert.equal(out.timing,undefined);assert.equal(out.idleFrames,false);
+  await out.packet(new Uint8Array([1,2,3,4]));
+  assert.deepEqual(calls.map(c=>c[0]),[0,8,1]);
+  const fallback=await launch({platform:'win32',renderer,fail:true,samples:4});
+  assert.deepEqual(fallback.calls.map(c=>c[1].readUInt32LE(16)),[4,1]);
+  const linux=await launch({renderer});
+  assert.deepEqual(linux.addons,['./kdvk.node']);assert.equal(linux.rustedGraphics.running.renderer,'native');
+ }
+});
+
+test('missing Windows drivers fall back to PixiJS without overwriting the requested renderer',async()=>{
+ for(const renderer of ['dx12','vulkan']){
+  const {rustedGraphics:g,kd11Output}=await launch({platform:'win32',renderer,missing:true});
+  assert.equal(g.running.renderer,'pixi');assert.equal(g.requested.renderer,renderer);
+  assert(g.page.includes('Game/pixi.min.js'));assert(!g.page.includes('rusted-kinks/scene.js'));
+  assert.equal(kd11Output,undefined);
+ }
 });

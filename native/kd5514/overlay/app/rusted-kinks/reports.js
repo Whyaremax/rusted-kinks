@@ -13,7 +13,7 @@
     'KDPurgeFilterSprites','KDCullRTList','UpdateModels','KDGetRenderTexture','KDTickRTCache','KDCullPreloadedAssets']){
   if(/^(RK|KDPlay)/.test(g[name]?.name||''))watch(name,()=>g[name]);
  }
- if(running?.renderer==='native'){
+ if(['native','dx12','vulkan'].includes(running?.renderer)){
   watch('PIXI',()=>g.PIXI);
   for(const name of ['Application','Sprite','Texture','Container'])
    watch('PIXI.'+name,()=>g.PIXI?.[name]);
@@ -33,7 +33,7 @@
  function annotate(report){
   if(typeof report!=='string')return report;
   sample('unknown');
-  const renderer=running?.renderer==='native'&&graphics.nativeBackend==='vulkan'?'native Vulkan':running?.renderer;
+  const renderer=running?.renderer==='dx12'?'native DX12':['native','vulkan'].includes(running?.renderer)&&graphics.nativeBackend==='vulkan'?'native Vulkan':running?.renderer;
   const lines=[marker,'Rusted Kinks 0.1.7.3 | '+(renderer||'unknown')+' | '+(running?.profile||'unknown')+
    ' | WASM queue '+(turns?.wasm?'on':'off')];
   for(const [label,names] of changes)

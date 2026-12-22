@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#ifdef _WIN32
+#include "../win-pane.hpp"
+#include <vulkan/vulkan.h>
+#else
 #ifndef VK_USE_PLATFORM_XLIB_KHR
 #error Define VK_USE_PLATFORM_XLIB_KHR before including vulkan.h
 #endif
 #include <vulkan/vulkan.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/shape.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -14,7 +19,7 @@
 #include <vector>
 
 // The Electron parent owns the input and HTML controls. The Vulkan pane is
-// an input-transparent child, with holes cut in its visible X11 shape.
+// an input-transparent child, with holes cut in its visible region.
 struct WindowVK {
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   WindowVK() = default;
@@ -22,8 +27,12 @@ struct WindowVK {
   WindowVK &operator=(const WindowVK &) = delete;
 
 private:
+#ifdef _WIN32
+  rk::Pane pane;
+#else
   Display *display = nullptr;
   Window child = 0;
+#endif
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -44,6 +53,9 @@ private:
     if (result != VK_SUCCESS)
       throw std::runtime_error(std::string("Vulkan ") + action + " failed (" + std::to_string(result) + ")");
   }
+#ifdef _WIN32
+  bool alive() {return pane.alive();}
+#else
   // X11 requests complete asynchronously. Trap a stale Electron XID only
   // while issuing window requests, and preserve the host's own handler.
   struct XTrap {
@@ -87,6 +99,7 @@ private:
     }
     return true;
   }
+#endif
   void dropChain() {
     if (!device)
       return;
@@ -158,6 +171,18 @@ private:
         break;
       }
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+#ifdef _WIN32
+    // Electron already paces the game. Avoid blocking its IPC thread behind
+    // a second FIFO when the driver supports low-latency presentation.
+    uint32_t modeCount = 0;
+    check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &modeCount, nullptr), "count present modes");
+    std::vector<VkPresentModeKHR> modes(modeCount);
+    check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &modeCount, modes.data()), "present modes");
+    if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end())
+      ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end())
+      ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+#endif
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = swapchain;
     VkSwapchainKHR next = VK_NULL_HANDLE;
@@ -224,6 +249,17 @@ private:
   }
 
 public:
+#ifdef _WIN32
+  void open(VkInstance inst, uintptr_t parent, uint32_t, uint32_t) {
+    instance = inst;
+    pane.open(parent, L"RKVulkanView");
+    w = h = 1;
+    VkWin32SurfaceCreateInfoKHR ci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    ci.hwnd = pane.child;
+    ci.hinstance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(pane.child,GWLP_HINSTANCE));
+    check(vkCreateWin32SurfaceKHR(instance,&ci,nullptr,&surface),"create Win32 surface");
+  }
+#else
   void open(VkInstance inst, uint32_t parent, uint32_t width, uint32_t height) {
     if (display || !inst || !parent)
       throw std::runtime_error("Expected an X11 parent window");
@@ -255,6 +291,7 @@ public:
     check(vkCreateXlibSurfaceKHR(instance, &ci, nullptr, &surface), "create X11 surface");
   }
 
+#endif
   void attach(VkPhysicalDevice physical, VkDevice dev, uint32_t family, VkQueue q) {
     gpu = physical;
     device = dev;
@@ -296,6 +333,15 @@ public:
       throw std::runtime_error("Invalid Vulkan bounds");
     if (!alive())
       return;
+#ifdef _WIN32
+    pane.bounds(list,count);
+    mapped = list[2]>0 && list[3]>0;
+    if (mapped && (w!=uint32_t(list[2]) || h!=uint32_t(list[3]))) {
+      w=list[2];h=list[3];stale=true;
+    }
+  }
+
+#else
     XTrap trap(display);
     if (list[2] <= 0 || list[3] <= 0) {
       if (mapped)
@@ -332,6 +378,7 @@ public:
       child = 0;
   }
 
+#endif
   bool show(VkImage source, uint32_t width, uint32_t height) {
     if (!mapped || !alive() || !width || !height)
       return true;
@@ -391,12 +438,16 @@ public:
       vkDestroyCommandPool(device, pool, nullptr);
     if (surface)
       vkDestroySurfaceKHR(instance, surface, nullptr);
+#ifdef _WIN32
+    pane.close();
+#else
     // Closing our private X connection also destroys the child if its
     // Electron parent has not already been torn down.
     if (display) {
       XTrap trap(display);
       XCloseDisplay(display);
     }
+#endif
     device = VK_NULL_HANDLE;
     queue = VK_NULL_HANDLE;
     ready = VK_NULL_HANDLE;
@@ -405,8 +456,10 @@ public:
     cmd = VK_NULL_HANDLE;
     surface = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
+#ifndef _WIN32
     display = nullptr;
     child = 0;
+#endif
     mapped = false;
   }
 };

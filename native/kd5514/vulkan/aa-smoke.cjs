@@ -36,7 +36,7 @@ async function test(dx,parent=Buffer.alloc(8)){
    assert.equal(b[4*(4*64+8)],0);assert.equal(b[4*(4*64+7)],255);
    tested.push(n+'x MSAA');dx(6);
   }
-  for(const g of [2,3,4,8]){
+  for(const g of caps.maxGrid===1?[]:[2,3,4,8]){
    const stats=start(1,g);
    assert.equal(stats.grid,g);assert.equal(stats.effectiveSamples,g*g);
    await submit(words(1,1,1,1),Buffer.from([255,0,0,255]));
@@ -52,7 +52,7 @@ async function test(dx,parent=Buffer.alloc(8)){
    assert.equal(idle.unchanged,before.unchanged+1);assert.equal(idle.draws,before.draws);
    tested.push(g*g+'x SSAA');dx(6);
   }
-  if(process.env.RK_AA_MAX==='1'){
+  if(caps.maxGrid!==1&&process.env.RK_AA_MAX==='1'){
    for(const w of [4000,2000]){
     const grid=Math.min(32,Math.floor(caps.maxSide/w),Math.floor(Math.sqrt(caps.aaBytes/(2*w*w))));
     if(grid<2)continue;

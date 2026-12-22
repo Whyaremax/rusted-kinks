@@ -45,6 +45,9 @@ async function open(compress=false){
 
 test('portrait quadrants preserve thin edges, transparency, flips and layer replacement',{skip:disabled},async()=>{
  const {dx,frame,send}=await open();
+ // Only DX11 uses the coverage planner. All three backends must reproduce
+ // the uncropped portrait, including flips and a replaced translucent layer.
+ const planner=!['dx12','vulkan'].includes(dx(5).backend);
  const layer=(id,...parts)=>[words(8,id,64,64,64,64,1,0,0,64,64),...parts,words(9)];
  const patch=(l,t,r,b,alpha=1)=>words(12,1,8,l,t,r,b,1,1,1,alpha);
  const plane=(id,marker,flip)=> {
@@ -59,6 +62,11 @@ test('portrait quadrants preserve thin edges, transparency, flips and layer repl
   for(let i=0;i<12;i++){
    const pixels=await draw(-1,flip);
    assert(pixels.equals(reference),'tile removal changed a pixel');
+   if(!planner){
+    assert.equal(pixels[4*(3*64+(flip?60:3))],255,'opaque patch inside portrait');
+    assert.equal(pixels[4*(38*64+38)],0,'transparent gap');
+    return;
+   }
    if(dx(5).planHits>start.planHits)return;
   }
   assert.fail('coverage never reached a cached plan');
@@ -69,11 +77,11 @@ test('portrait quadrants preserve thin edges, transparency, flips and layer repl
    ...layer(3,patch(0,0,12,12),patch(16,0,32,16,.5)));
   await compare(false);
   const stats=dx(5);
-  assert(stats.coveredTexels>0&&stats.trimmedTexels>0);
+  if(planner)assert(stats.coveredTexels>0&&stats.trimmedTexels>0);
   await compare(true);
   await send(...layer(3,patch(0,0,12,12,.25)));
   await compare(true);
-  assert.equal(dx(5).coverageErrors,0);
+  if(planner)assert.equal(dx(5).coverageErrors,0);
  }finally{dx(6)}
 });
 
@@ -118,6 +126,7 @@ test('exact upload packing, swizzles, auxiliary sampling, promotion and release'
 test('GPU timing is opt-in, counts completed frames only, and resets between sessions',{skip:disabled},async t=>{
  const {dx,frame,send}=await open();
  try{
+  if(['dx12','vulkan'].includes(dx(5).backend))return t.skip('DX11 timestamp interface only');
   const set=v=>dx(10,Buffer.from([v,0,0,0]));
   assert.equal(typeof dx(10),'string','adapter name is still available');
   assert.throws(()=>dx(10,Buffer.alloc(3)));

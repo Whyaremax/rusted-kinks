@@ -16,10 +16,10 @@ if(process.isMainFrame&&location.protocol==='file:'&&location.pathname.endsWith(
     })}
    }:{}),save:value=>ipcRenderer.invoke('rk-options',value)
   });
-  if(startup.running.renderer==='native')contextBridge.exposeInMainWorld('kd11Output',{
+  if(['native','dx12','vulkan'].includes(startup.running.renderer))contextBridge.exposeInMainWorld('kd11Output',{
    mode:startup.running.profile,
+   ...(startup.windows?{fps:startup.running.fps,idleFrames:startup.running.idleFrames}:{}),
    ...(startup.nativeBackend==='dx11'?{
-    fps:startup.running.fps,idleFrames:startup.running.idleFrames,
     timing:enable=>ipcRenderer.invoke('rk-frame-meter',enable)
    }:{}),
    bc7:!!startup.info?.bc7,

@@ -17,10 +17,13 @@ function checkImage() {
         assert.ok(expected.equals(pixels.subarray(y*128, y*128+128)), 'stale upload or descriptor');
 }
 
+let msaaOnly=false;
 for (const grid of [1, 3]) {
+    if(grid>1 && msaaOnly) break;
     dx(0, Buffer.from(new Uint32Array([0, 0, 32, 32, 1, 0, 0, grid]).buffer));
     try {
         const start = dx(5);
+        msaaOnly=start.maxGrid===1;
         for (let x = 0; x < 32; ++x) {
             const data = upload(1, x%4 < 2 ? 64 : 128, color(x));
             send(...data);
@@ -35,11 +38,18 @@ for (const grid of [1, 3]) {
 
         const uploadPair = [...upload(1, 1, color(0)), ...upload(2, 1, color(1))];
         const a = square(1, 0), b = square(2, 1);
+        const beforePair=dx(5);
         send(...uploadPair, screen(0), a, b, a, b, a, b, words(6));
         checkImage();
         const stats = dx(5);
-        assert.ok(stats.descriptorHits >= 4, 'source descriptors were rebuilt');
-        assert.ok(stats.spriteDraws >= 38, 'ordinary quads took the effects path');
+        if (stats.batchSlots === 16) {
+            assert.equal(stats.draws-beforePair.draws,1,'DX12 should batch both textures in order');
+            assert.equal(stats.spriteDraws-beforePair.spriteDraws,1,'DX12 sprite fast path');
+            assert.equal(stats.quads-beforePair.quads,6);
+        } else {
+            assert.ok(stats.descriptorHits >= 4, 'source descriptors were rebuilt');
+            assert.ok(stats.spriteDraws >= 38, 'ordinary quads took the effects path');
+        }
         const before = dx(5).submissions;
         for (let i = 0; i < 100; i++) send(screen(0), words(6));
         assert.equal(dx(5).submissions, before, 'unchanged frames submitted');
@@ -54,4 +64,4 @@ for (const grid of [1, 3]) {
         dx(6);
     }
 }
-console.log('Vulkan upload ordering, descriptor cache, and idle checks passed');
+console.log('GPU upload ordering, texture batching, and idle checks passed');
