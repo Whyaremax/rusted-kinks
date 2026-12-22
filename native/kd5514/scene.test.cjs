@@ -47,6 +47,8 @@ function runtime(mode='laptop',idleFrames=false){
     finally{drawingTarget=false}
    },
    reset(v){pos=0;reserve(v.length);stream.set(v);pos=v.length},
+   finish(){finishStream();return stream.length},
+   warm(r){pos=7;beginSceneCache(r,false);endSceneCache();return scenes.get(r).stage.flags.length},
    offscreen:()=>Array.from(stream.subarray(0,pos)),
    encode:()=>Array.from(new Float32Array(encode().buffer)),
    board(renderer){boardCache(0,renderer);return pos},
@@ -226,6 +228,60 @@ function sprite(id,x,y,w=10,h=12){
          0,0,2000,1000,1,0,1,0,0,1,1,1];
 }
 const screen=[3,0,2000,1000,0,0,1];
+test('scene storage handles changing sprite counts and drops sustained excess capacity',()=>{
+ const {lab}=runtime(),r={board:{id:9}};
+ const many=Array.from({length:3000},(_,i)=>sprite(100+i,i%1900,20)).flat();
+ const one=sprite(99,400,20);
+ function draw(v){lab.reset([...screen,...v]);return lab.stage(r)}
+ draw(many);draw([...many,...one]);
+ const storage=r.last.buffer;
+ draw(many);assert.equal(r.last.buffer,storage);
+ assert.equal(r.last.length,many.length);
+ assert.equal(draw(many)[6],0);
+ draw([...many,...one]);assert.equal(r.last.buffer,storage);
+ assert.deepEqual(Array.from(r.last.slice(-34)),one);
+ const keys=lab.warm(r),peak=lab.finish();
+ assert(keys>=3000);assert(peak>65536);
+ draw(one);assert.notEqual(r.last.buffer,storage);
+ assert.equal(r.last.byteLength,r.last.buffer.byteLength);
+ for(let i=0;i<119;i++){
+  assert.equal(lab.warm(r),keys);assert.equal(lab.finish(),peak);
+ }
+ assert.equal(lab.warm(r),128);
+ for(let i=0;i<119;i++)lab.finish();
+ assert.equal(lab.finish(),65536);
+ assert.equal(draw(one)[6],0);
+});
+test('a reused board still counts toward peak command storage before it is discarded',()=>{
+ const {lab}=runtime(),r={board:{id:9}};
+ const map=[3,9,2000,1000,0,0,1,...Array.from({length:2500},()=>sprite(10,20,30)).flat()];
+ lab.reset(map);assert.equal(lab.board(r),map.length);
+ const peak=lab.finish();
+ for(let i=0;i<239;i++){
+  lab.reset(map);assert.equal(lab.board(r),0);
+  assert.equal(lab.finish(),peak);
+ }
+ // Check both fields in the final comparison pair.
+ for(const k of [1,2]){
+  map[map.length-k]=.5;lab.reset(map);
+  assert.equal(lab.board(r),map.length);
+ }
+});
+test('partial replay includes warped corners and updates old slots before a full fallback',()=>{
+ for(const mode of ['desktop','laptop']){
+  const {lab}=runtime(mode),r={board:{id:9}};
+  const warped=sprite(11,500,500),mark=sprite(12,10,10),bg=sprite(13,0,0,2000,1000);
+  warped[10]=15;warped[11]=14;
+  function draw(){lab.reset([...screen,...warped,...mark,...bg]);return lab.stage(r)}
+  draw();mark[21]=.5;
+  const words=draw();
+  assert.equal(words[6],2);assert.equal(words[12],11);
+  assert.equal(draw()[6],0);
+  mark[21]=.25;bg[21]=.5;
+  assert.equal(draw()[6],1);assert.equal(draw()[6],0);
+  assert.deepEqual(Array.from(r.last),[...warped,...mark,...bg]);
+ }
+});
 test('compact records keep tint, orientation, blend and target boundaries',()=>{
  const {lab}=runtime();
  const plain=sprite(31,10,20),part=sprite(51,40,70);

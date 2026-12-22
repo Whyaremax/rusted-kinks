@@ -561,7 +561,17 @@ function effects(list,parent){
 }
 // A stream contains target binds, compact instanced quads, releases and a final present.
 // Upload buffers are sent separately and in order before a frame referencing them.
-let stream=new Float32Array(65536),pos=0;
+const initialWords=65536;
+let stream=new Float32Array(initialWords),pos=0,peakWords=0,sampleFrames=0;
+function finishStream(){
+ // encode() owns a copy. Only resize between frames, after offscreen passes
+ // and the screen have both finished using the shared command buffer.
+ peakWords=Math.max(peakWords,pos);pos=0;
+ if(++sampleFrames<120)return;
+ if(stream.length>initialWords&&peakWords*4<stream.length)
+  stream=new Float32Array(Math.max(initialWords,peakWords*2));
+ peakWords=sampleFrames=0;
+}
 function reserve(n){if(pos+n>stream.length){const s=new Float32Array(Math.max(stream.length*2,pos+n));s.set(stream);stream=s}}
 function bind(b,w,h,clear){
  reserve(7);stream[pos++]=3;stream[pos++]=b?.id||0;stream[pos++]=w;stream[pos++]=h;
@@ -593,9 +603,12 @@ function beginSceneCache(renderer,board){
  // Bound the extra storage under large modded scenes. The remaining quads
  // continue through the ordinary encoder.
  const count=Math.min(n,4096);
- if(!scene||scene.flags.length<count){
+ // A transient crowd or menu should not pin thousands of unused keys.
+ // Wait for sustained low demand so toggling panels keeps the warm cache.
+ if(scene)scene.small=scene.flags.length>=512&&count*4<scene.flags.length?scene.small+1:0;
+ if(!scene||scene.flags.length<count||scene.small>=120){
   const size=Math.ceil(count/128)*128;
-  scene=pair[slot]={keys:new Float64Array(size*keySize),flags:new Uint8Array(size),cold:0,skip:0};
+  scene=pair[slot]={keys:new Float64Array(size*keySize),flags:new Uint8Array(size),cold:0,skip:0,small:0};
  }
  if(scene.skip>0){
   if(!--scene.skip)scene.flags.fill(0);
@@ -1005,24 +1018,42 @@ function traverse(o,p,a,clip,fx,board){
  if(o instanceof Sprite)drawSprite(o,m,a,clip,fx,p);
  if(o.shapes)drawShapes(o,m,a,clip,fx);
  if(o.sortableChildren&&o.sortDirty)o.sortChildren();
- for(const child of o.children)traverse(child,m,a,clip,fx,board);
+ if(o.children.length!==0)for(const child of o.children)traverse(child,m,a,clip,fx,board);
 }
 
 let pending=0,delivery=Promise.resolve();
 const dirty=new Set();
 const counts=diag.cache={partial:0,multiple:0,full:0,reused:0,map:0,hits:0,misses:0,shapeHits:0};
+function sameQuad(prior,i,j){
+ // Compare pairs of float32 fields without reinterpreting signed zero or
+ // creating typed-array views for each of the 34-word records.
+ for(let k=0;k<34;k+=2)
+  if(stream[i+k]!==prior[j+k]||stream[i+k+1]!==prior[j+k+1])return false;
+ return true;
+}
 function same(start,prior,cache){
  if(!prior||prior.length!==pos-start)return false;
  for(let i=0;i<7;i++)if(prior[i]!==stream[start+i])return false;
  if(cache?.reusedWords===prior.length-7)return true;
  for(let i=7;i<prior.length;i+=34){
   if(cache&&cache.flags[(i-7)/34]>=reused)continue;
-  for(let k=i;k<i+34;k++)if(prior[k]!==stream[start+k])return false;
+  if(!sameQuad(prior,start+i,i))return false;
  }
  return true;
 }
 function snapshot(start,end,prior){
- const saved=prior?.length===end-start?prior:new Float32Array(end-start);
+ const length=end-start;
+ let saved=prior;
+ if(prior?.length!==length){
+  // Vary the view when a tooltip or animated sprite changes the count.
+  // Release large backing stores when leaving a busy screen.
+  const capacity=prior?prior.buffer.byteLength/4:0;
+  if(prior&&length<=capacity&&length*2>=capacity)saved=new Float32Array(prior.buffer,0,length);
+  else if(prior&&length>=4096){
+   const storage=new Float32Array(length+Math.ceil(length/16));
+   saved=storage.subarray(0,length);
+  }else saved=new Float32Array(length);
+ }
  saved.set(stream.subarray(start,end));
  return saved;
 }
@@ -1030,6 +1061,7 @@ function depends(i){
  return dirty.has(stream[i+1])||stream[i+4]&&dirty.has(stream[i+4])||stream[i+5]&&dirty.has(stream[i+5]);
 }
 function boardCache(begin,renderer){
+ peakWords=Math.max(peakWords,pos);
  const cache=endSceneCache();
  const id=renderer.board.id;
  // The lighting and portrait passes can run without changing map pixels.
@@ -1054,6 +1086,7 @@ function boardCache(begin,renderer){
  renderer.lastBoard=snapshot(begin,pos,renderer.lastBoard);
 }
 function stageCache(start,renderer){
+ peakWords=Math.max(peakWords,pos);
  const cache=endSceneCache();
  const first=start+7,last=renderer.last,end=pos,s=outputScale;
  // Up to six disjoint screen rectangles. Reuse their coordinates across
@@ -1083,15 +1116,19 @@ function stageCache(start,renderer){
   boxes[used++]=l;boxes[used++]=t;boxes[used++]=r;boxes[used++]=b;
  };
  const match=(i,j)=>{
-  if(i-first!==j||!cache||!(cache.flags[j/34]>=reused))
-   for(let k=0;k<34;k++)if(stream[i+k]!==last[j+k])return false;
+  if((i-first!==j||!cache||!(cache.flags[j/34]>=reused))&&!sameQuad(last,i,j))return false;
   if(dirty.size&&depends(i)){extent(stream,i);extent(last,j)}
   return true;
  };
  if(!full&&last.length===end-first){
   if(dirty.size||cache?.reusedWords!==last.length){
    for(let i=first,j=0;!full&&i<end;i+=34,j+=34){
-    if(!match(i,j)){changed=true;extent(stream,i);extent(last,j)}
+    if(!match(i,j)){
+     extent(stream,i);extent(last,j);
+     // Both extents have consumed the old record. Update just this slot
+     // unless we fall back to a complete snapshot below.
+     if(!full)for(let k=0;k<34;k++)last[j+k]=stream[i+k];
+    }
    }
   }
  }else if(!full){
@@ -1120,14 +1157,17 @@ function stageCache(start,renderer){
  if(used>4)counts.multiple++;
  const v=renderer.last;
  for(let j=0;j<used;j+=4){
-  const l=boxes[j],t=boxes[j+1],r=boxes[j+2],b=boxes[j+3];
+  // Test in scene coordinates. The scissor command still uses output pixels.
+  const l=boxes[j]/s,t=boxes[j+1]/s,r=boxes[j+2]/s,b=boxes[j+3]/s;
   bind(null,2000,1000,2);reserve(4);
-  stream[pos++]=l;stream[pos++]=t;stream[pos++]=r;stream[pos++]=b;
+  for(let k=j;k<j+4;k++)stream[pos++]=boxes[k];
   for(let i=0;i<v.length;i+=34){
-   if(Math.max(v[i+6],v[i+8],v[i+10],v[i+12])*s<=l||Math.min(v[i+6],v[i+8],v[i+10],v[i+12])*s>=r||
-      Math.max(v[i+7],v[i+9],v[i+11],v[i+13])*s<=t||Math.min(v[i+7],v[i+9],v[i+11],v[i+13])*s>=b)continue;
+   if(v[i+6]<=l&&v[i+8]<=l&&v[i+10]<=l&&v[i+12]<=l||
+      v[i+6]>=r&&v[i+8]>=r&&v[i+10]>=r&&v[i+12]>=r||
+      v[i+7]<=t&&v[i+9]<=t&&v[i+11]<=t&&v[i+13]<=t||
+      v[i+7]>=b&&v[i+9]>=b&&v[i+11]>=b&&v[i+13]>=b)continue;
    const box=v[i+29]===-1&&renderer.lastPlanes.get(v[i+1]);
-   if(box&&(box[2]*s<=l||box[0]*s>=r||box[3]*s<=t||box[1]*s>=b))continue;
+   if(box&&(box[2]<=l||box[0]>=r||box[3]<=t||box[1]>=b))continue;
    reserve(34);for(let k=0;k<34;k++)stream[pos++]=v[i+k];
   }
  }
@@ -1619,7 +1659,7 @@ class Renderer{
    // A clean screen reuses the native backbuffer. Keep ticking gameplay and
    // mods, but don't allocate or send a no-op present across the bridge.
    if(!refresh&&startScreen===0&&pos===7&&!stream[6]&&!release.length&&!uploads.size){
-    pos=0;diag.quiet++;diag.ms+=performance.now()-start;return;
+    finishStream();diag.quiet++;diag.ms+=performance.now()-start;return;
    }
    refresh=false;
    for(const id of release){reserve(2);stream[pos++]=2;stream[pos++]=id}
@@ -1632,7 +1672,7 @@ class Renderer{
    }
    uploads.clear();
    reserve(1);stream[pos++]=6;
-   const bytes=encode();pos=0;
+   const bytes=encode();finishStream();
    pending++;diag.stage++;delivery=delivery.then(()=>send(queue,bytes));
   }
   diag.ms+=performance.now()-start;
