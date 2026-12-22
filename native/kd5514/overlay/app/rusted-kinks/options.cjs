@@ -5,7 +5,7 @@ const choices={
  shadows:['off','ray','path'],
  renderer:['pixi','native','on12'],profile:['desktop','laptop','battery'],samples:[1,2,4,8,16,32,64,...Array.from({length:31},(_,i)=>'ss'+(i+2))],
  portraits:[true,false],turns:[true,false],aggressiveTurns:[false,true],bc7:[false,true],leanUI:[true,false],
- fps:[60,90,120,144,0],idleFrames:[false,true]
+ fps:[60,90,120,144,0],idleFrames:[false,true,'deep']
 };
 const defaults={renderer:'pixi',profile:'desktop',samples:2,portraits:true,turns:true,aggressiveTurns:false,bc7:false,leanUI:true,fps:60,idleFrames:false,shadows:'ray'};
 function validate(input){

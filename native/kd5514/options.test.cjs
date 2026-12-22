@@ -154,6 +154,9 @@ test('old profiles keep normal pacing and only native desktop offers higher caps
  const m=menu(validate(old));m.select('Performance');
  for(const n of [90,120,144,0,60]){await m.click('fps');assert.equal(m.saved.fps,n)}
  await m.click('idleFrames');assert.equal(m.saved.idleFrames,true);
+ await m.click('idleFrames');assert.equal(validate(m.saved).idleFrames,'deep');
+ assert.match(m.row('idleFrames').name,/Deep/);
+ await m.click('idleFrames');assert.equal(m.saved.idleFrames,false);
  await m.click('profile');assert(m.row('fps').block());
  const linux=menu(defaults,{nativeBackend:'vulkan'});linux.select('Performance');
  for(const key of ['fps','idleFrames','meter'])assert(!linux.row(key));

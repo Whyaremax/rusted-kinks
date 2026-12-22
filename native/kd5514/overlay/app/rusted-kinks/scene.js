@@ -6,15 +6,15 @@
 const outputScale=kd11Output.mode==='desktop'?2:1;
 const diag=window.KDNative={errors:[],misses:[],filters:{},stats:{},quiet:0,workerUploads:0,workerFallbacks:0,skipped:0,stage:0,ms:0,bytes:0};
 diag.power=kd11Output.mode;
-diag.rest=diag.updates=diag.updateMs=0;
+diag.rest=diag.deepRest=diag.hiddenSkips=diag.updates=diag.updateMs=0;
 // Wait for sustained *identical* frames, never just a stationary player.
-// The game ticker is independent. A mod can explicitly wake the screen
+// Only Deep also paces updates. A mod can explicitly wake the screen
 // after direct display-list edits, otherwise the next probe will see them.
 let activity=0;
 function wakeScreen(){activity++}
 diag.wake=wakeScreen;
 if(kd11Output.idleFrames){
- for(const event of ['pointermove','pointerdown','pointerup','pointercancel','wheel','keydown','keyup','input','blur','touchstart','touchend'])
+ for(const event of ['pointermove','pointerdown','pointerup','pointercancel','wheel','keydown','keyup','input','blur','touchstart','touchmove','touchend','touchcancel','gamepadconnected','gamepaddisconnected'])
   addEventListener(event,wakeScreen,{capture:true,passive:true});
 }
 const error=e=>{if(diag.errors.length<8)diag.errors.push(String(e?.stack||e).slice(0,750));};
@@ -1707,39 +1707,61 @@ class Ticker{
  }
 }
 Ticker.shared=new Ticker();
-// Only automatically scheduled screen draws may rest. Keep explicit render()
-// calls, offscreen work, animation and the dungeon itself at their normal rate.
+function idleMenu(){
+ return typeof KinkyDungeonState!=='undefined'&&KinkyDungeonState==='Game'&&
+  typeof KinkyDungeonDrawState!=='undefined'&&
+  (KinkyDungeonDrawState==='Inventory'||KinkyDungeonDrawState==='Restart')&&
+  typeof KinkyDungeonCurrentTick!=='undefined'&&!refresh&&!pos&&!pending&&
+  !uploads.size&&!dirty.size&&!diag.forceFull;
+}
+// Deep is opt-in. Keep checking for input at display speed, without changing
+// either ticker's selected cap or losing elapsed time between callbacks.
+function resting(app){
+ if(app.stillSince===undefined||!app.ticker.started||release.length||!idleMenu()||
+    app.activity!==activity||app.turn!==KinkyDungeonCurrentTick||app.screen!==KinkyDungeonDrawState)return false;
+ const now=performance.now();
+ return now-app.stillSince>=2000&&now<app.probeAt;
+}
 function scheduledRender(){
- const screen=typeof KinkyDungeonDrawState==='undefined'?null:KinkyDungeonDrawState;
- if(!kd11Output.idleFrames||typeof KinkyDungeonState==='undefined'||KinkyDungeonState!=='Game'||
-    (screen!=='Inventory'&&screen!=='Restart')||typeof KinkyDungeonCurrentTick==='undefined'||
-    refresh||pos||pending||release.length||uploads.size||dirty.size||diag.forceFull){
+ // Hidden windows have no visible backbuffer. Still flush offscreen commands
+ // and resource changes, and force a complete presentation on restoration.
+ if(document.hidden&&this.renderer.last&&!pos&&!release.length&&!uploads.size&&!dirty.size&&!diag.forceFull){
+  this.stillSince=undefined;refresh=true;diag.hiddenSkips++;return;
+ }
+ const deep=kd11Output.idleFrames==='deep';
+ if(!kd11Output.idleFrames||!idleMenu()||(!deep&&release.length)){
   this.stillSince=undefined;
   return this.render();
  }
+ const screen=KinkyDungeonDrawState;
  const now=performance.now();
  if(this.activity!==activity||this.turn!==KinkyDungeonCurrentTick||this.screen!==screen){
   this.activity=activity;this.turn=KinkyDungeonCurrentTick;this.screen=screen;
   this.stillSince=undefined;
  }
- if(this.stillSince!==undefined&&now-this.stillSince>=500&&now<this.probeAt){
+ if(!release.length&&this.stillSince!==undefined&&now-this.stillSince>=500&&now<this.probeAt){
   diag.rest++;return;
  }
- const before=diag.quiet;
+ // A texture eviction can send a packet without changing a single pixel.
+ // For Deep use the damage result so housekeeping doesn't wake both tickers.
+ const before=deep?counts.reused:diag.quiet;
  this.render();
- if(before===diag.quiet)this.stillSince=undefined;
+ if(before===(deep?counts.reused:diag.quiet))this.stillSince=undefined;
  else{
   this.stillSince??=now;
-  this.probeAt=now+100;
+  this.probeAt=now+(deep&&now-this.stillSince>=2000?200:100);
  }
 }
 class Application{
  constructor(opts){
   this.stage=new Container();this.view=document.createElement('canvas');this.renderer=new Renderer(this.view,opts);
   this.ticker=new Ticker();
-  this.ticker.add(kd11Output.idleFrames?scheduledRender:this.render,this);
+  this.ticker.add(scheduledRender,this);
   if(kd11Output.timing)diag.refreshBounds??=()=>{invalidate();bounds(this.view)};
-  const tick=t=>{try{Ticker.shared.tick(t);this.ticker.tick(t)}catch(e){error(e)}};
+  const tick=t=>{try{
+   if(kd11Output.idleFrames==='deep'&&resting(this)){diag.deepRest++;return}
+   Ticker.shared.tick(t);this.ticker.tick(t);
+  }catch(e){error(e)}};
 
    const frame=t=>{requestAnimationFrame(frame);tick(t)};
    requestAnimationFrame(frame);

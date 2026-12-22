@@ -556,23 +556,9 @@ test('clean screens omit packets until a refresh, bounds change or release',asyn
  assert.equal(stats.errors.length,0);
 });
 test('still menus rest between checks while callbacks and immediate invalidations stay live',async()=>{
- const {box,Application,Ticker,stats,Graphics,Texture}=runtime('desktop',true);
- Texture.WHITE.baseTexture.sent=true;
- let time=0,updates=0,callbacks=0;
- Object.assign(box,{devicePixelRatio:1,performance:{now:()=>time},requestAnimationFrame:fn=>{box.frame=fn},
-  KinkyDungeonState:'Game',KinkyDungeonDrawState:'Inventory',KinkyDungeonCurrentTick:1});
- box.document.getElementById=()=>null;box.document.querySelectorAll=()=>[];
- box.kd11Output.bounds=()=>{};box.kd11Output.packet=async()=>({});
- const app=new Application({resolution:1,width:2000,height:1000});
- app.view.getBoundingClientRect=()=>({x:0,y:0,width:500,height:250});
- const g=new Graphics().beginFill(0xaa12bb).drawRect(30,10,50,50);
- app.stage.addChild(g);
- Ticker.shared.add(()=>updates++);app.ticker.add(()=>callbacks++);
- async function frames(n){
-  for(let i=0;i<n;i++){time+=20;box.frame(time);await new Promise(setImmediate)}
- }
+ const {box,stats,counts,g,frames}=idleFixture(true);
  await frames(70);
- assert(stats.rest>20,stats.errors.join('\n'));assert.equal(updates,70);assert.equal(callbacks,70);
+ assert(stats.rest>20,stats.errors.join('\n'));assert.equal(counts.updates,70);assert.equal(counts.callbacks,70);
  const sent=stats.stage;
  g.shapes[0].x++;
  await frames(5);
@@ -587,7 +573,117 @@ test('still menus rest between checks while callbacks and immediate invalidation
  await frames(40);
  const rest=stats.rest;
  box.KinkyDungeonDrawState='Game';await frames(60);
- assert.equal(stats.rest,rest);assert.equal(updates,callbacks);
+ assert.equal(stats.rest,rest);assert.equal(counts.updates,counts.callbacks);
+ assert.deepEqual(Array.from(stats.errors),[]);
+});
+function idleFixture(mode,profile='desktop',step=20){
+ const {box,Application,Ticker,stats,Graphics,Texture,RenderTexture}=runtime(profile,mode);
+ Texture.WHITE.baseTexture.sent=true;
+ let time=0;
+ const counts={updates:0,callbacks:0,packets:0,elapsed:0};
+ Object.assign(box,{devicePixelRatio:1,performance:{now:()=>time},requestAnimationFrame:fn=>{box.frame=fn},
+  KinkyDungeonState:'Game',KinkyDungeonDrawState:'Inventory',KinkyDungeonCurrentTick:1});
+ box.document.getElementById=()=>null;box.document.querySelectorAll=()=>[];
+ box.kd11Output.bounds=()=>{};box.kd11Output.packet=async()=>{counts.packets++;return {}};
+ const app=new Application({resolution:1,width:2000,height:1000});
+ app.view.getBoundingClientRect=()=>({x:0,y:0,width:500,height:250});
+ const g=new Graphics().beginFill(0xaa12bb).drawRect(30,10,50,50);
+ app.stage.addChild(g);
+ Ticker.shared.add(()=>{counts.updates++;counts.elapsed+=Ticker.shared.deltaMS});
+ app.ticker.add(()=>counts.callbacks++);
+ async function frames(n){
+  for(let i=0;i<n;i++){time+=step;box.frame(time);await new Promise(setImmediate)}
+ }
+ return {box,app,stats,g,counts,frames,RenderTexture};
+}
+test('deep idle paces only still menus, keeps elapsed time and wakes on the next tick',async()=>{
+ const {box,app,stats,g,counts,frames}=idleFixture('deep');
+ await frames(90);assert.equal(counts.updates,90);
+ await frames(60);
+ const before={...counts};
+ await frames(500);
+ assert.equal(counts.updates-before.updates,50);
+ assert.equal(counts.callbacks,counts.updates);
+ assert.equal(counts.elapsed-before.elapsed,10000);
+ assert.equal(counts.packets,before.packets);
+ assert(stats.deepRest>=450);
+ for(const wake of [box.events.pointerdown,box.events.keydown,box.events.wheel,box.events.touchmove,
+    box.refresh,stats.wake,()=>box.KinkyDungeonCurrentTick++,()=>box.KinkyDungeonDrawState='Restart']){
+  await frames(150);
+  const prior=counts.updates;
+  wake();await frames(1);
+  assert.equal(counts.updates,prior+1);
+  await frames(19);assert.equal(counts.updates,prior+20);
+ }
+ await frames(150);const packets=counts.packets;
+ g.shapes[0].x++;await frames(10);
+ assert.equal(counts.packets,packets+1);
+ await frames(150);const prior=counts.updates;
+ box.KinkyDungeonDrawState='Game';await frames(200);
+ assert.equal(counts.updates,prior+200);assert.equal(app.ticker.maxFPS,60);
+ assert.deepEqual(Array.from(stats.errors),[]);
+});
+test('deep idle cooperates with the power profiles and high-refresh caps',async()=>{
+ for(const [profile,hz,active] of [['desktop',144,144],['desktop',90,90],['laptop',120,60],['battery',60,30]]){
+  const {box,app,stats,counts,frames}=idleFixture('deep',profile,1000/hz);
+  Object.assign(box,{PIXI:box.window.PIXI,PIXIapp:app,KDNative:stats,KDModelAtlases:{},
+   KDGetModelAtlasURL(){},KDModelResolutionListIndex:1,KDResolutionListIndex:1,KDModelResolution:1,
+   KDResolution:1,resolution:1,PIXIWidth:2000,PIXIHeight:1000});
+  box.document.hasFocus=()=>true;box.document.readyState='complete';box.kd11Output.fps=hz;
+  const wake=box.events.pointermove;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'overlay/app/rusted-kinks/power.js'),'utf8'),box);
+  await frames(4*hz);
+  const prior=counts.updates;
+  await frames(2*hz);
+  assert(counts.updates-prior>=9&&counts.updates-prior<=11,profile);
+  assert(stats.deepRest>0);
+  const old=counts.updates;
+  wake();if(wake!==box.events.pointermove)box.events.pointermove({type:'pointermove'});
+  await frames(hz);
+  assert(Math.abs(counts.updates-old-active)<=1,profile);
+  assert.equal(app.ticker.maxFPS,active);
+  assert.deepEqual(Array.from(stats.errors),[]);
+ }
+});
+test('releasing unused textures flushes immediately without a fresh two-second warmup',async()=>{
+ const {counts,frames,RenderTexture,stats}=idleFixture('deep');
+ await frames(150);
+ const sent=counts.packets,updates=counts.updates;
+ for(let n=0;n<13;n++){
+  const b=RenderTexture.create({width:16,height:16}).baseTexture;
+  b.sent=true;b.dispose();
+ }
+ await frames(1);assert.equal(counts.packets,sent+1);
+ await frames(9);assert.equal(counts.updates,updates+1);
+ assert.deepEqual(Array.from(stats.errors),[]);
+});
+test('deep idle never sleeps through animation, target work or other screens',async()=>{
+ const {box,app,stats,g,counts,frames,RenderTexture}=idleFixture('deep');
+ for(let i=0;i<160;i++){g.shapes[0].x++;await frames(1)}
+ assert.equal(counts.updates,160);assert.equal(stats.deepRest,0);
+ await frames(150);assert(stats.deepRest>0);
+ const sent=counts.packets;
+ app.renderer.render(g,{renderTexture:RenderTexture.create({width:128,height:128})});
+ await frames(1);assert.equal(counts.packets,sent+1);
+ box.KinkyDungeonDrawState='ModScreen';
+ const prior=counts.updates;
+ await frames(200);assert.equal(counts.updates,prior+200);
+ assert.deepEqual(Array.from(stats.errors),[]);
+});
+test('hidden screens skip scheduled draws but flush targets and present on return',async()=>{
+ const {box,app,stats,g,counts,frames,RenderTexture}=idleFixture(false);
+ await frames(5);
+ const sent=counts.packets;
+ box.document.hidden=true;
+ for(let i=0;i<50;i++){g.shapes[0].x++;await frames(1)}
+ assert.equal(stats.hiddenSkips,50);assert.equal(counts.packets,sent);
+ assert.equal(counts.updates,55);assert.equal(counts.callbacks,55);
+ app.renderer.render(g,{renderTexture:RenderTexture.create({width:128,height:128})});
+ await frames(1);assert.equal(counts.packets,sent+1);
+ await frames(5);app.render();await frames(1);
+ assert.equal(counts.packets,sent+2);
+ box.document.hidden=false;await frames(1);
+ assert.equal(counts.packets,sent+3);
  assert.deepEqual(Array.from(stats.errors),[]);
 });
 test('uploads retain order, bypass BC7 for canvases, and draw last on worker fallback',async()=>{

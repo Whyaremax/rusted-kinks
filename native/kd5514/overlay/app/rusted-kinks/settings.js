@@ -111,7 +111,7 @@
  if(!vulkan)performanceRows.push(
   button('fps','Frame limit',[60,90,120,144,0],v=>rates[settings.profile]?rates[settings.profile][0]+' FPS':
    !enabled()?'Native only':v?v+' FPS':'Display',()=>!enabled()||settings.profile!=='desktop'),
-  button('idleFrames','Idle menus',[false,true],v=>!enabled()?'Native only':v?'On':'Off',()=>!enabled()),
+  button('idleFrames','Idle menus',[false,true,'deep'],v=>!enabled()?'Native only':v==='deep'?'Deep':v?'On':'Off',()=>!enabled()),
   {type:'button',refvar:'RK5514_meter',
    get name(){return 'Frame meter  '+(window.KDNative?.meter?.visible?'On':'Off')},
    block:()=>!window.KDNative?.meter,click:()=>window.KDNative?.meter?.toggle()??true});
@@ -182,7 +182,7 @@
    if(!vulkan){
     help(4,battery()?'10 FPS when idle or in background':rate?'Up to 30 idle, 10-15 in background':
      'Display uses your screen refresh rate');
-    help(5,'Reduces work in inventory and pause');
+    help(5,settings.idleFrames==='deep'?'Still menus slow game and mod updates to 5 Hz':'Reduces work in inventory and pause');
     help(6,window.KDNative?.meter?'F9 toggles live DX11 stats':'Start in Native DX11 to use F9');
    }else if(rate){
     const row=3;
