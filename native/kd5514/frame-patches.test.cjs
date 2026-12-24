@@ -33,12 +33,62 @@ test('5.5.14 frame changes are line stable and skip changed implementations',opt
  assert.ok(patch(patched)===patched);
  for(const name of ['KDUpdateVision','KinkyDungeonDrawEnemies','KDCullSprites','KDCullSpritesList','KDCullModelContainers','DrawCharacter','KDDraw','KDDrawMap',
    'KinkyDungeonDrawEnemiesHP','KinkyDungeonDrawGame','KDUpdateModelList','ModelDrawLayer','KDCullModelContainerContainer',
-   'DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD']){
+   'DrawTextVisKD','FillRectKD','DrawRectKD','FillCircleBarKD','KDGetRestraintsEligible']){
   const fn=part(source,name);
   assert.ok(part(patched,name)!==fn,name);
   const changed='\n'+fn.replace('{','{ /* changed */');
   assert.ok(patch(changed)===changed);
  }
+});
+test('board cleanup preserves drawn, detached and HUD sprites through live map edits',opt,()=>{
+ function run(s){
+  const block=part(s,'KinkyDungeonDrawGame').match(/(?:for \(let sprite of kdpixisprites\.entries\(\)\) \{|kdpixisprites\.forEach\(\(sprite,key\)=>\{)[\s\S]*?\.destroy\(\);\n +\}\n +\}(?:\);)?/);
+  assert.ok(block);
+  const events=[],kdgameboard={removeChild:o=>events.push('remove '+o.id)};
+  const kdpixisprites=new Map(),kdprimitiveparams=new Map(),kdSpritesDrawn=new Set(['keep']);
+  function put(id,parent){
+   kdpixisprites.set(id,{id,parent,filters:[],destroy(){
+    assert.equal('filters' in this,false);
+    events.push('destroy '+id);
+    if(id==='first')put('added',kdgameboard);
+   }});
+   kdprimitiveparams.set(id,true);
+  }
+  put('first',kdgameboard);put('hud',{});put('keep',kdgameboard);put('gone',null);
+  put('last',kdgameboard);kdpixisprites.set('missing',null);
+  vm.runInNewContext(block[0],{kdgameboard,kdpixisprites,kdprimitiveparams,kdSpritesDrawn});
+  return [events,[...kdpixisprites.keys()],[...kdprimitiveparams.keys()]];
+ }
+ const original=run(source);
+ assert.deepEqual(original[1],['hud','keep','gone','missing']);
+ assert.deepEqual(run(patched),original);
+});
+test('eligibility retains KD tag order, custom properties and live definition edits',opt,()=>{
+ function run(s){
+  const g={KinkyDungeonStatsChoice:new Map(),KinkyDungeonNewGame:0,KDGetWillPercent:()=>1,
+   geteligrest_lastTagsEnemy:null,geteligrest_lastIgnoreTags:null,geteligrest_lastExtraTags:null,
+   geteligrest_lastTags:null,KinkyDungeonRestraintVariants:{}};
+  vm.runInNewContext(part(source,'KDGeteligrest_gettags')+'\n'+part(s,'KDGetRestraintsEligible'),g);
+  return vm.runInNewContext(`(()=>{
+   const enemy={tags:['a','b','c','d','e']};
+   const all=[
+    {},{b:3,a:7},{d:0},Object.create({c:9}),
+    Object.defineProperty({},'e',{value:7}), Object.assign(Object.create(null),{e:4}),
+    {other:5}, {a:1e16,b:-1e16,c:12}
+   ];
+   globalThis.KinkyDungeonRestraints=all.map((enemyTags,i)=>({
+    name:'r'+i,weight:2,Group:'g'+i,minLevel:0,allFloors:true,enemyTags,enemyTagsMult:{b:2,d:3}
+   }));
+   const check=(e=enemy)=>KDGetRestraintsEligible(e,1,'grv',false,null,false,false,false,null,true)
+    .map(v=>[v.restraint.name,v.weight]);
+   const first=check();
+   all[0].c=11;delete all[1].a;all[1].b=7;
+   return JSON.stringify([first,check(),check({tags:['c']}),check({tags:['a','b','c','other']})]);
+  })()`,g);
+ }
+ const result=run(source);
+ assert.ok(JSON.parse(result)[0].length>=6);
+ assert.equal(run(patched),result);
 });
 test('layer visibility rechecks own poses after edits and mod callbacks',opt,()=>{
  function run(s){

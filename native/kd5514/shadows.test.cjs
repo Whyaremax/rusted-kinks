@@ -173,6 +173,25 @@ test('visible actors move without retracing the static shadows or leaving stale 
  assert.equal(frame(0,2,[12,10]).builds,1);
  frame();assert.deepEqual(a.read(),clear);
 });
+test('out-of-range actors leave light uploads alone and the filtered bounds include every lit pixel',()=>{
+ const a=game('path');
+ a.g.KDNative={};
+ const first=a.frame();
+ const pixels=a.read();
+ assert.equal(a.frame(0,2,[19,14]).uploads,first.uploads);
+ assert.deepEqual(a.read(),pixels);
+ const w=(a.g.KinkyDungeonGridWidthDisplay+1)*8;
+ for(const actors of [[11,10],[],[8,10]]){
+  a.frame(0,2,actors);
+  const [left,top,right,bottom]=a.sprite.texture.baseTexture.rkLightBounds;
+  const data=a.read();
+  assert.ok(right<w);
+  for(let i=0;i<data.length/4;i++)if(data[4*i+3]){
+   const x=i%w,y=Math.floor(i/w);
+   assert.ok(x>left&&y>top&&x+1<right&&y+1<bottom);
+  }
+ }
+});
 test('path mode shares direct samples, caches the bounce, and switching off removes the overlay',()=>{
  const a=game(),{frame,set,api}=a;
  set(11,10,'1');frame();const ray=a.read();

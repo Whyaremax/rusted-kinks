@@ -99,6 +99,16 @@ function sprites(s){
   .replace('    }\n    if (cull)','    });\n    if (cull)');
 }
 
+function mapSprites(s){
+ // This earlier cull only removes objects attached to the game board.
+ // Avoid an entry array and a drawn-map lookup for every HUD element.
+ return s.replace(/for \(let sprite of kdpixisprites\.entries\(\)\) \{[\s\S]*?sprite\[1\]\.destroy\(\);\n +\}\n +\}/,block=>
+  block.replace('for (let sprite of kdpixisprites.entries()) {','kdpixisprites.forEach((sprite,key)=>{')
+   .replace('!kdSpritesDrawn.has(sprite[0]) && sprite[1] && sprite[1].parent == kdgameboard',
+    'sprite && sprite.parent == kdgameboard && !kdSpritesDrawn.has(key)')
+   .replaceAll('sprite[0]','key').replaceAll('sprite[1]','sprite')+');');
+}
+
 function models(s){
  // Keep clear() per frame, including when refresh is false. Drawn flags
  // must never survive until another frame. Both timeouts use the same count.
@@ -123,8 +133,30 @@ function primitive(s){
   .replaceAll("p[0] != 'X' && p[0] != 'Y'", "key != 'X' && key != 'Y'");
 }
 
+// A definition needs at least one additive enemy tag to be eligible.
+// The dictionary usually has far fewer keys than an enemy's tag set.
+// Read it live each call and leave the actual weighting in KD's order.
+function eligible(s){
+ const prefilter=`
+ const rkFilter=tags instanceof Map && tags.size>3 &&
+  Array.from(tags.keys()).every(t=>typeof t==='string' && !(t in Object.prototype));
+ for (let restraint of KinkyDungeonRestraints) {
+  if(rkFilter && restraint.enemyTags){
+   const proto=Object.getPrototypeOf(restraint.enemyTags);
+   if(proto===Object.prototype || proto===null){
+    let found=false;
+    for(const key of Object.getOwnPropertyNames(restraint.enemyTags)){
+     if(tags.has(key)){found=true;break}
+    }
+    if(!found)continue;
+   }
+  }`;
+ return s.replace('for (let restraint of KinkyDungeonRestraints) {',prefilter.replace(/\s*\n\s*/g,' '));
+}
+
 const changes=[
  ...require('./turn-view.js').changes,
+ ['KDGetRestraintsEligible','3e7a53f3c496982d',eligible],
  // Observe KD's mod-adjusted light list and only the actors KD actually
  // draws. The shadow layer never changes vision, brightness or enemy AI.
  ['KDUpdateVision','dd22d463d6bbebb8',s=>s.replace('KDVisionUpdate = 0;',
@@ -156,7 +188,7 @@ const changes=[
  ['KDCullSpritesList','921b39ff948b9c7a',sprites],
  ['KinkyDungeonDrawEnemiesHP','008e95374811a0c3',tooltip],
  // Empty objects are truthy. Retain the original timeout for failed loads.
- ['KinkyDungeonDrawGame','5b88885d6511c0a6',s=>s.replace(
+ ['KinkyDungeonDrawGame','5b88885d6511c0a6',s=>mapSprites(s).replace(
   'Object.values(KDAssetsLoading).length > 0 || KDAtlasesLoading',
   'Object.keys(KDAssetsLoading).length || Object.keys(KDAtlasesLoading).length')],
  ['KDUpdateModelList','30afe7c432f63fae',wardrobe],

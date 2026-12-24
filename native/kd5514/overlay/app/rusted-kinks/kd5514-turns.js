@@ -66,6 +66,34 @@ install("KDSetPathfindCache","655:3923238179",function KDSetPathfindCache(PathMa
     }
     if(Finalindex)PathMap.set(Finalindex,newPath.slice(0));
 });
+// A* reaches the same cell from up to eight directions. Only the final
+// diagonal penalty depends on the parent for ordinary, unoccupied terrain.
+// Guard the reads we can elide. Mods can also replace helpers after startup.
+const terrainRules={
+    KinkyDungeonMapGet:'99:1389146449', KinkyDungeonTilesGet:'81:8477552',
+    KDWiredDoorPathable:'521:1717425862', KinkyDungeonVisionGet:'109:2786169635',
+    KinkyDungeonFogGet:'98:1333594639', KinkyDungeonNoEnemyExceptSub:'609:3403543339',
+    KDTileSlows:'352:2797331678', KDEffectTileTags:'343:3031821500',
+    KDEffectTileTagsLoc:'377:2248985237', KDGetEffectTiles:'219:2059921469',
+    KDGetEffectTilesLoc:'194:1386963104', KinkyDungeonEffectTilesGet:'147:2339581387',
+    KDistEuclideanApprox:'132:366207585',
+};
+const reads=Object.keys(terrainRules);
+const vanilla=reads.every(name=>typeof globalThis[name]==='function'&&fingerprint(globalThis[name])===terrainRules[name]);
+let terrain, generation=0;
+function beginTerrain(width,height){
+    // KD permits probes up to 20 cells beyond every map edge. A padded
+    // stride prevents those coordinates aliasing an in-bounds cell.
+    const count=(width+40)*(height+40);
+    if(!vanilla||!stockEnemies||!Number.isInteger(width)||!Number.isInteger(height)||width<3||height<1||count>65536
+        ||!KDMapData.Tiles||KDMapData.Tiles['undefined,undefined']||!KDMapData.EffectTiles)return 0;
+    for(let i=0;i<reads.length;i++)if(globalThis[reads[i]]!==helpers[i])return 0;
+    if(!terrain||terrain.seen.length<count||generation===0xffffffff){
+        terrain={seen:new Uint32Array(count),cost:new Float64Array(count),best:new Float64Array(count)};
+        generation=0;
+    }
+    return ++generation;
+}
 install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(startx, starty, endx, endy, blockEnemy, blockPlayer, ignoreLocks, Tiles, RequireLight, noDoors, needDoorMemory, Enemy, trimLongDistance, heuristicOverride, taxicab, ignoreTrafficLaws, allowPassable, ignoreAllWeighting, Leashtarget, RequireFog, EnemyWeight, ignoreBlockers, preferFog, treatInvisibleAsEmpty) {
     if (preferFog) {
         let ret = KinkyDungeonFindPath(startx, starty, endx, endy, blockEnemy, blockPlayer, ignoreLocks, Tiles, RequireLight, noDoors, needDoorMemory, Enemy, trimLongDistance, heuristicOverride, taxicab, ignoreTrafficLaws, allowPassable, ignoreAllWeighting, Leashtarget, true, EnemyWeight, ignoreBlockers, false, treatInvisibleAsEmpty);
@@ -127,55 +155,73 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
     let closed = new Map();
     let costBonus = 0;
     let MapTile = null;
-    let moveCost = 1;
-    let succ = new Map();
+    // Distinct neighbours have distinct linear keys at width >= 3.
+    // Apply improvements directly in KD's original x/y order. Keep the
+    // staging map for odd grids and callbacks that can change the stride.
+    const staged = !(Number.isInteger(KDMapData.GridWidth) && KDMapData.GridWidth >= 3) || heuristicOverride;
+    const succ = staged ? new Map() : null;
+    const stride = KDMapData.GridWidth + 40;
+    const token = !staged && (blockEnemy || blockPlayer || needDoorMemory) &&
+        Number.isInteger(startx) && Number.isInteger(starty) && typeof TilesTemp === 'string' &&
+        beginTerrain(KDMapData.GridWidth,KDMapData.GridHeight);
+    const memo = token && terrain;
+    // The heap accepts unsigned keys. KD can explore off-map cells
+    // while previewing paths in unknown terrain.
+    const bias = memo ? 20 * (KDMapData.GridWidth + 1) : 0;
     let xx = 0;
     let yy = 0;
     let loc = "";
     let allowWiredDoors = TilesTemp.includes('D') && (!Enemy || !KDIsFlying(Enemy));
     let queue=null, tried=false;
+    function improve(q,x,y,g,f,s) {
+        const queued = open.get(q);
+        if (queued && !(queued.f > f)) return;
+        const previous = closed.get(q);
+        if (previous && !(previous.f > f)) return;
+        const node = {x,y,g,f,s};
+        open.set(q,node);
+        if(queue && queue===owner && q!==s && !offer(heap,q+bias,node)){
+            queue=null; wasmStats.fallbacks++;
+        }
+    }
     while (open.size > 0) {
         if (trimLongDistance && (closed.size > KDPFTrim || open.size > 3 * KDPFTrim)) {
             console.log("Quit pathfinding");
             return undefined;
         }
-        let lowest_old = undefined;
         let lowest = undefined;
         let lc = 1000000000;
         let dx = 0;
         let dy = 0;
-        if (!tried && heap && open.size>=48) {
+        if (!tried && heap && open.size>=12) {
             tried=true;
             owner={};
             queue=owner;
             heap.reset();
             for (const [key,node] of open) {
-                if (!offer(heap,key,node)) {queue=null; wasmStats.fallbacks++; break;}
+                if (!offer(heap,key+bias,node)) {queue=null; wasmStats.fallbacks++; break;}
             }
             if(queue) wasmStats.searches++;
         }
         if(queue && queue===owner) {
             const key=heap.pop();
-            lowest=open.get(key);
+            lowest=open.get(key-bias);
             if(key<0 || !lowest){queue=null; lowest=undefined; wasmStats.fallbacks++;}
             else wasmStats.pops++;
         }
         if(!lowest) open.forEach(o => {
             if (o.f < lc) {
                 lc = o.f;
-                lowest_old = lowest;
                 lowest = o;
             }
         });
         if (lowest) {
-            let lowLoc = xy.key(lowest.x,lowest.y);
             let locIndex = pool ? xy.pathKey(pool,lowest.x,lowest.y) : (!blockEnemy && !blockPlayer && !RequireLight && !RequireFog && !noDoors && !needDoorMemory) ?
-                `${lowLoc},${endx},${endy},${tileShort}` : null;
+                `${xy.key(lowest.x,lowest.y)},${endx},${endy},${tileShort}` : null;
             let lowIndex = lowest.x + lowest.y * KDMapData.GridWidth;
             let cacheHit = !blockEnemy && !blockPlayer && !RequireLight && !RequireFog && !noDoors && !needDoorMemory
                 && ((ignoreLocks && KDPathCacheIgnoreLocks.has(locIndex)) || (!ignoreLocks && KDPathCache.has(locIndex)));
-            moveCost = 1;
-            succ = new Map();
+            if(succ)succ.clear();
             for (let x = -1; x <= 1; x++) {
                 for (let y = -1; y <= 1; y++) {
                     if ((x != 0 || y != 0) && (!taxicab || y == 0 || x == 0)) {
@@ -185,47 +231,31 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
                             continue;
                         if (yy < -20 || yy >= KDMapData.GridHeight + 20)
                             continue;
-                        loc = xy.key(xx,yy);
-                        let tile = (xx == endx && yy == endy) ? "" : KinkyDungeonMapGet(xx, yy);
-                        MapTile = KinkyDungeonTilesGet(loc);
-                        const useWiredDoor = allowWiredDoors && KDWiredDoorPathable(lowest.x, lowest.y, MapTile);
-                        if (xx == endx && yy == endy) {
-                            closed.set(lowIndex, lowest);
-                            let newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y, endx, endy);
-                            if (!blockEnemy && !blockPlayer && !RequireLight && !RequireFog && !noDoors && !needDoorMemory) {
-                                if (ignoreLocks) {
-                                    if (!KDPathCacheIgnoreLocks.has(index))
-                                        KDSetPathfindCache(KDPathCacheIgnoreLocks, newPath, endx, endy, tileShort, index);
-                                }
-                                else {
-                                    if (!KDPathCache.has(index))
-                                        KDSetPathfindCache(KDPathCache, newPath, endx, endy, tileShort, index);
-                                }
-                            }
-                            KDPathfindingCacheFails++;
-                            if (newPath.length > 0 && TilesTemp.includes(KinkyDungeonMapGet(newPath[0].x, newPath[0].y)))
-                                return newPath;
-                            else
-                                return undefined;
-                        }
-                        else if (cacheHit) {
-                            let newPath = [];
-                            if (ignoreLocks) {
+                        const slot = xx + 20 + (yy + 20) * stride;
+                        if (memo && memo.seen[slot] === token) {
+                            costBonus = memo.cost[slot];
+                            // A diagonal can only add to the cost. A repeated
+                            // approach that can't beat the cheapest prior one
+                            // has the same heuristic and cannot improve f.
+                            if (!(1 + costBonus + lowest.g < memo.best[slot])) continue;
+                        } else if (memo && treatInvisibleAsEmpty && !(xx == endx && yy == endy)
+                            && !(KinkyDungeonVisionGet(xx,yy)>0 || KinkyDungeonFogGet(xx,yy)>0)) {
+                            // An unknown cell is blocked during the explored
+                            // pass, then costs ten in the fallback preview.
+                            // Neither branch needs tile, effect or actor data.
+                            memo.seen[slot] = token;
+                            memo.best[slot] = Infinity;
+                            costBonus = memo.cost[slot] = RequireLight || RequireFog ? NaN : 10;
+                            if (Number.isNaN(costBonus)) continue;
+                        } else {
+                            loc = xy.key(xx,yy);
+                            let tile = (xx == endx && yy == endy) ? "" : KinkyDungeonMapGet(xx, yy);
+                            MapTile = KinkyDungeonTilesGet(loc);
+                            const useWiredDoor = allowWiredDoors && (!memo || MapTile?.wireType) && KDWiredDoorPathable(lowest.x, lowest.y, MapTile);
+                            if (xx == endx && yy == endy) {
                                 closed.set(lowIndex, lowest);
-                                newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y);
-                                let endPath = KDPathCacheIgnoreLocks.get(locIndex);
-                                KDPathfindingCacheHits++;
-                                newPath.push(...endPath);
-                            }
-                            else {
-                                closed.set(lowIndex, lowest);
-                                newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y);
-                                let endPath = KDPathCache.get(locIndex);
-                                KDPathfindingCacheHits++;
-                                newPath.push(...endPath);
-                            }
-                            if (newPath.length > 0) {
-                                if (newPath[0] && KDistChebyshev(newPath[0].x - startx, newPath[0].y - starty) < 1.5) {
+                                let newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y, endx, endy);
+                                if (!blockEnemy && !blockPlayer && !RequireLight && !RequireFog && !noDoors && !needDoorMemory) {
                                     if (ignoreLocks) {
                                         if (!KDPathCacheIgnoreLocks.has(index))
                                             KDSetPathfindCache(KDPathCacheIgnoreLocks, newPath, endx, endy, tileShort, index);
@@ -234,114 +264,153 @@ install("KinkyDungeonFindPath","15538:1737398913",function KinkyDungeonFindPath(
                                         if (!KDPathCache.has(index))
                                             KDSetPathfindCache(KDPathCache, newPath, endx, endy, tileShort, index);
                                     }
-                                    return newPath;
                                 }
-                                else if (ignoreLocks) {
-                                    KDPathCacheIgnoreLocks.delete(locIndex);
+                                KDPathfindingCacheFails++;
+                                if (newPath.length > 0 && TilesTemp.includes(KinkyDungeonMapGet(newPath[0].x, newPath[0].y)))
+                                    return newPath;
+                                else
+                                    return undefined;
+                            }
+                            else if (cacheHit) {
+                                let newPath = [];
+                                if (ignoreLocks) {
+                                    closed.set(lowIndex, lowest);
+                                    newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y);
+                                    let endPath = KDPathCacheIgnoreLocks.get(locIndex);
+                                    KDPathfindingCacheHits++;
+                                    newPath.push(...endPath);
                                 }
                                 else {
-                                    KDPathCache.delete(locIndex);
+                                    closed.set(lowIndex, lowest);
+                                    newPath = KinkyDungeonGetPath(closed, lowest.x, lowest.y);
+                                    let endPath = KDPathCache.get(locIndex);
+                                    KDPathfindingCacheHits++;
+                                    newPath.push(...endPath);
                                 }
+                                if (newPath.length > 0) {
+                                    if (newPath[0] && KDistChebyshev(newPath[0].x - startx, newPath[0].y - starty) < 1.5) {
+                                        if (ignoreLocks) {
+                                            if (!KDPathCacheIgnoreLocks.has(index))
+                                                KDSetPathfindCache(KDPathCacheIgnoreLocks, newPath, endx, endy, tileShort, index);
+                                        }
+                                        else {
+                                            if (!KDPathCache.has(index))
+                                                KDSetPathfindCache(KDPathCache, newPath, endx, endy, tileShort, index);
+                                        }
+                                        return newPath;
+                                    }
+                                    else if (ignoreLocks) {
+                                        KDPathCacheIgnoreLocks.delete(locIndex);
+                                    }
+                                    else {
+                                        KDPathCache.delete(locIndex);
+                                    }
+                                }
+                                else
+                                    return undefined;
+                                continue;
                             }
-                            else
-                                return undefined;
-                        }
-                        else if ((!RequireLight || KinkyDungeonVisionGet(xx, yy) > 0)
-                            && (!RequireFog || KinkyDungeonVisionGet(xx, yy) > 0 || KinkyDungeonFogGet(xx, yy) > 0)
-                            && ((treatInvisibleAsEmpty &&
-                                !(KinkyDungeonVisionGet(xx, yy) > 0 || KinkyDungeonFogGet(xx, yy) > 0))
-                                || ((TilesTemp.includes(tile) || useWiredDoor)
-                                    && (ignoreLocks || !MapTile || !MapTile.Lock || (Enemy && KDLocks[MapTile.Lock].canNPCPass(xx, yy, MapTile, Enemy)))
-                                    && (ignoreBlockers || !KinkyDungeonEnemyAt(xx, yy)?.Enemy?.immobile)
-                                    && (!blockEnemy || !!EnemyWeight
-                                        || ((needDoorMemory && KinkyDungeonVisionGet(xx, yy) <= 0.1)
+                            else if ((!RequireLight || KinkyDungeonVisionGet(xx, yy) > 0)
+                                && (!RequireFog || KinkyDungeonVisionGet(xx, yy) > 0 || KinkyDungeonFogGet(xx, yy) > 0)
+                                && ((treatInvisibleAsEmpty &&
+                                    !(KinkyDungeonVisionGet(xx, yy) > 0 || KinkyDungeonFogGet(xx, yy) > 0))
+                                    || ((TilesTemp.includes(tile) || useWiredDoor)
+                                        && (ignoreLocks || !MapTile || !MapTile.Lock || (Enemy && KDLocks[MapTile.Lock].canNPCPass(xx, yy, MapTile, Enemy)))
+                                        && (ignoreBlockers || !KinkyDungeonEnemyAt(xx, yy)?.Enemy?.immobile)
+                                        && (!blockEnemy || !!EnemyWeight
+                                            || ((needDoorMemory && KinkyDungeonVisionGet(xx, yy) <= 0.1)
+                                                || ((Leashtarget > 0 && Leashtarget == KinkyDungeonEnemyAt(xx, yy)?.leash?.entity)
+                                                    || KinkyDungeonNoEnemyExceptSub(xx, yy, false, Enemy)
+                                                    || (allowPassable && KDCanPassEnemy(KDPlayer(), KinkyDungeonEnemyAt(xx, yy))))))
+                                        && (!blockPlayer || KinkyDungeonPlayerEntity.x != xx || KinkyDungeonPlayerEntity.y != yy)
+                                        && (!needDoorMemory || tile != "d" || KDMapData.TilesMemory[loc]?.includes("Open") || useWiredDoor)))) {
+                                costBonus = 0;
+                                if (!treatInvisibleAsEmpty || (KinkyDungeonFogGet(xx, yy) > 0 || KinkyDungeonVisionGet(xx, yy) > 0)) {
+                                    if (EnemyWeight && (!treatInvisibleAsEmpty || KinkyDungeonVisionGet(xx, yy) > 0)) {
+                                        if (!(((needDoorMemory && KinkyDungeonVisionGet(xx, yy) <= 0.1)
                                             || ((Leashtarget > 0 && Leashtarget == KinkyDungeonEnemyAt(xx, yy)?.leash?.entity)
                                                 || KinkyDungeonNoEnemyExceptSub(xx, yy, false, Enemy)
-                                                || (allowPassable && KDCanPassEnemy(KDPlayer(), KinkyDungeonEnemyAt(xx, yy))))))
-                                    && (!blockPlayer || KinkyDungeonPlayerEntity.x != xx || KinkyDungeonPlayerEntity.y != yy)
-                                    && (!needDoorMemory || tile != "d" || KDMapData.TilesMemory[xx + "," + yy]?.includes("Open") || useWiredDoor)))) {
-                            costBonus = 0;
-                            if (!treatInvisibleAsEmpty || (KinkyDungeonFogGet(xx, yy) > 0 || KinkyDungeonVisionGet(xx, yy) > 0)) {
-                                if (EnemyWeight && (!treatInvisibleAsEmpty || KinkyDungeonVisionGet(xx, yy) > 0)) {
-                                    if (!(((needDoorMemory && KinkyDungeonVisionGet(xx, yy) <= 0.1)
-                                        || ((Leashtarget > 0 && Leashtarget == KinkyDungeonEnemyAt(xx, yy)?.leash?.entity)
-                                            || KinkyDungeonNoEnemyExceptSub(xx, yy, false, Enemy)
-                                            || (allowPassable && KDCanPassEnemy(KDPlayer(), KinkyDungeonEnemyAt(xx, yy))))))) {
-                                        costBonus += EnemyWeight;
+                                                || (allowPassable && KDCanPassEnemy(KDPlayer(), KinkyDungeonEnemyAt(xx, yy))))))) {
+                                            costBonus += EnemyWeight;
+                                        }
+                                    }
+                                    if (!ignoreTrafficLaws && !ignoreAllWeighting) {
+                                        if ((!memo || KDMapData.EffectTiles[loc]) && KDEffectTileTagsLoc(loc)?.danger)
+                                            costBonus += 12;
+                                        if (Enemy) {
+                                            if (memo && !KDMapData.EffectTiles[loc] ? "gW".includes(tile) : KDTileSlows(Enemy, xx, yy))
+                                                costBonus += 3;
+                                        }
+                                        else if (tile == "V" && !(MapTile?.Sfty))
+                                            costBonus = 14;
+                                        else if (tile == "N")
+                                            costBonus = 30;
+                                        else if (tile == "D")
+                                            costBonus = 2.5;
+                                        else if (tile == "g")
+                                            costBonus = 5;
+                                        else if (tile == "L")
+                                            costBonus = 4;
+                                        else if (tile == "T")
+                                            costBonus = 2;
+                                        costBonus = (MapTile && MapTile.Lock) ? costBonus + 2 : costBonus;
+                                        costBonus = (MapTile && MapTile.OL) ? costBonus + 12 : costBonus;
+                                        costBonus = (KDMapData.Traffic?.length > 0 && KDMapData.Traffic[yy])
+                                            ? costBonus + (KDMapData.Traffic[yy][xx] || 0) : costBonus;
+                                        costBonus = Math.max(0, costBonus);
+                                    }
+                                    else if (!ignoreAllWeighting) {
+                                        if (tile == "V" && !(MapTile?.Sfty))
+                                            costBonus = 3;
+                                        else if (tile == "N")
+                                            costBonus = 8;
+                                        else if (tile == "L")
+                                            costBonus = 2;
                                     }
                                 }
-                                if (!ignoreTrafficLaws && !ignoreAllWeighting) {
-                                    if (KDEffectTileTagsLoc(loc)?.danger)
-                                        costBonus += 12;
-                                    if (Enemy) {
-                                        if (KDTileSlows(Enemy, xx, yy))
-                                            costBonus += 3;
-                                    }
-                                    else if (tile == "V" && !(MapTile?.Sfty))
-                                        costBonus = 14;
-                                    else if (tile == "N")
-                                        costBonus = 30;
-                                    else if (tile == "D")
-                                        costBonus = 2.5;
-                                    else if (tile == "g")
-                                        costBonus = 5;
-                                    else if (tile == "L")
-                                        costBonus = 4;
-                                    else if (tile == "T")
-                                        costBonus = 2;
-                                    costBonus = (MapTile && MapTile.Lock) ? costBonus + 2 : costBonus;
-                                    costBonus = (MapTile && MapTile.OL) ? costBonus + 12 : costBonus;
-                                    costBonus = (KDMapData.Traffic?.length > 0 && KDMapData.Traffic[yy])
-                                        ? costBonus + (KDMapData.Traffic[yy][xx] || 0) : costBonus;
-                                    costBonus = Math.max(0, costBonus);
-                                }
-                                else if (!ignoreAllWeighting) {
-                                    if (tile == "V" && !(MapTile?.Sfty))
-                                        costBonus = 3;
-                                    else if (tile == "N")
-                                        costBonus = 8;
-                                    else if (tile == "L")
-                                        costBonus = 2;
-                                }
+                                else
+                                    costBonus = 10;
                             }
-                            else
-                                costBonus = 10;
-                            if (!!x && !!y) {
-                                let parent = lowest.s ? closed.get(lowest.s) : undefined;
-                                if (parent) {
-                                    dx = lowest.x - parent.x;
-                                    dy = lowest.y - parent.y;
-                                    if (dx != x || dy != y) {
-                                        costBonus += 0.41;
-                                    }
-                                    else
-                                        costBonus += 0.1;
-                                }
-                                else {
-                                    costBonus += 0.4;
-                                }
+                            else costBonus = null;
+                            // Locks, wires, effects and occupants can dispatch game
+                            // or mod callbacks. Re-evaluate those on every visit.
+                            if (memo && !MapTile?.wireType && !MapTile?.Lock && !KDMapData.EffectTiles[loc]
+                                && !KDUpdateEnemyCache && KDEnemyCache && !KDEnemyCache.has(loc)
+                                && (costBonus === null || Number.isFinite(costBonus))) {
+                                memo.cost[slot] = costBonus ?? NaN;
+                                memo.best[slot] = Infinity;
+                                memo.seen[slot] = token;
                             }
-                            succ.set(xx + KDMapData.GridWidth * yy, { x: xx, y: yy,
-                                g: moveCost + costBonus + lowest.g,
-                                f: moveCost + costBonus + lowest.g + heur(xx, yy, endx, endy),
-                                s: lowIndex });
+                            if (costBonus === null) continue;
                         }
+                        if (!!x && !!y) {
+                            let parent = lowest.s ? closed.get(lowest.s) : undefined;
+                            if (parent) {
+                                dx = lowest.x - parent.x;
+                                dy = lowest.y - parent.y;
+                                if (dx != x || dy != y) {
+                                    costBonus += 0.41;
+                                }
+                                else
+                                    costBonus += 0.1;
+                            }
+                            else {
+                                costBonus += 0.4;
+                            }
+                        }
+                        const q = xx + KDMapData.GridWidth * yy;
+                        const g = 1 + costBonus + lowest.g;
+                        if (memo && memo.seen[slot] === token) {
+                            if (g >= memo.best[slot]) continue;
+                            memo.best[slot] = g;
+                        }
+                        const f = g + heur(xx, yy, endx, endy);
+                        if (succ) succ.set(q,{x:xx,y:yy,g,f,s:lowIndex});
+                        else improve(q,xx,yy,g,f,lowIndex);
                     }
                 }
             }
-            succ.forEach(s => {
-                let q = s.x + KDMapData.GridWidth * s.y;
-                let openSucc = open.get(q);
-                if (!openSucc || openSucc.f > s.f) {
-                    let closedSucc = closed.get(q);
-                    if (!closedSucc || closedSucc.f > s.f) {
-                        open.set(q, s);
-                        if(queue && queue===owner && q!==lowIndex && !offer(heap,q,s)){
-                            queue=null; wasmStats.fallbacks++;
-                        }
-                    }
-                }
-            });
+            if(succ)succ.forEach(s=>improve(s.x+KDMapData.GridWidth*s.y,s.x,s.y,s.g,s.f,s.s));
             open.delete(lowIndex);
             closed.set(lowIndex, lowest);
         }
@@ -575,5 +644,8 @@ install("KinkyDungeonGetEnemy","5403:2790992367",function KinkyDungeonGetEnemy(e
         return KinkyDungeonGetEnemy(enemytags, Level, Index, Tile, requireTags, alliances, bonusTags, filterTags, requireSingleTag, 0, false);
     return undefined;
 });
+const stockEnemies=installed.includes('KinkyDungeonEnemyAt')&&installed.includes('KDGetEnemyCache');
+reads.push('KinkyDungeonEnemyAt','KDGetEnemyCache');
+const helpers=reads.map(name=>globalThis[name]);
 globalThis.KD5514Turns={installed,skipped,wasm:!!heap,wasmStats};
 })();

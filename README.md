@@ -4,9 +4,7 @@ performance patch for kinky dungeon 5.5.14 on windows x64, linux x64 and web bro
 
 if you remember kd hybrid, same project. i renamed it to rusted kinks and phased out the old setup.
 
-[windows 0.1.7.7](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.7/Rusted-Kinks-v0.1.7.7-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.7)
-
-**[v0.1.7.8-rc.3](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.8-rc.3)** · Windows x64 release candidate with a fix for wall torch lighting and automatic mipmapping on native DX11.
+[windows 0.1.7.8](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.8/Rusted-Kinks-v0.1.7.8-KD-5.5.14-Windows-x64.zip) | [linux 0.1.7.3](https://github.com/Whyaremax/rusted-kinks/releases/download/v0.1.7.3/Rusted-Kinks-v0.1.7.3-KD-5.5.14-Linux-x64.zip) | [release notes](https://github.com/Whyaremax/rusted-kinks/releases/tag/v0.1.7.8)
 
 **[Download edge for Windows x64](https://github.com/Whyaremax/rusted-kinks/raw/refs/heads/edge/edge/Rusted-Kinks-edge-KD-5.5.14-Windows-x64.zip)** · The latest experimental build for KD 5.5.14. This link follows the latest push to `edge`.
 
@@ -26,7 +24,13 @@ on linux drag the `resources` folder into the folder where `kinkydungeon` is and
 
 updating from an older 0.1.7 build? same thing.
 
-## in 0.1.7.8-rc.3
+## in 0.1.7.8
+
+less pathfinding work during crowded turns and less redraw work when sprites move. shadows only update when the light, view or a relevant shadow caster changes.
+
+to try native DX12 or Vulkan on windows, pick the renderer under Mod Configuration → Rusted Kinks and restart the game. both are experimental. DX11 still has portrait AA, and DX12 uses MSAA only.
+
+Deep idle under Performance skips redraws of still inventory and pause screens.
 
 wall torches now light the bricks next to them in both ray and path mode. the wall still blocks light behind it.
 

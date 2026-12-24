@@ -94,10 +94,12 @@ class BaseTexture{
  }
  setSize(w,h){
   if(this.mips)dropMips(this);
+  if(this.rkLightBounds)this.rkLightBounds=null;
   this.width=w;this.height=h;this.realWidth=Math.max(1,Math.round(w*this.resolution));this.realHeight=Math.max(1,Math.round(h*this.resolution));this.valid=w>0&&h>0;
  }
  update(){
   if(this.mips)dropMips(this);
+  if(this.rkLightBounds)this.rkLightBounds=null;
   this.dirty=true;this.revision=(this.revision||0)+1;wakeScreen();
  }
  dispose(){
@@ -928,6 +930,15 @@ function drawSprite(o,m,a,clip,fx,p){
  const t=sampled(o.texture);if(!t?.valid)return;
  const b=t.baseTexture,f=t.frame,z=t.trim||t.orig;
  const x=(t.trim?.x||0)-t.width*o.anchor.x,y=(t.trim?.y||0)-t.height*o.anchor.y;
+ // Only the native light layer knows the transparent margins of its
+ // generated canvas. Leave custom UVs, filters, warps and rotations alone.
+ const lit=b.rkLightBounds;
+ if(lit&&!drawingTarget&&o.constructor===Sprite&&!o.filters?.length&&!o.blendMode&&
+    !m.b&&!m.c&&m.a>0&&m.d>0&&!t.rotate&&!t.trim&&!f.x&&!f.y&&
+    f.width===b.width&&f.height===b.height&&z.width===b.width&&z.height===b.height&&b.resolution===1){
+  clip=[Math.max(clip[0],m.tx+(x+lit[0])*m.a),Math.max(clip[1],m.ty+(y+lit[1])*m.d),
+   Math.min(clip[2],m.tx+(x+lit[2])*m.a),Math.min(clip[3],m.ty+(y+lit[3])*m.d)];
+ }
  if(o instanceof SimplePlane&&!flatPlane(o,t)){
   if(b.framebuffer&&!b.sent)return;
   const {n,m:rows}=o,buf=o.geometry.buffers[0].data,verts=new Float32Array(8);
@@ -1105,14 +1116,26 @@ function stageCache(start,renderer){
   let b=Math.min(1000*s,Math.ceil(Math.min(v[i+25],map?map[3]:Math.max(v[i+7],v[i+9],v[i+11],v[i+13]))*s)+2);
   if(l>=r||t>=b)return;
   if(!Number.isFinite(l+t+r+b)){full=true;return}
-  for(let j=0;j<used;){
-   if(l>boxes[j+2]+8||t>boxes[j+3]+8||r<boxes[j]-8||b<boxes[j+1]-8){j+=4;continue}
-   if(l>=boxes[j]&&t>=boxes[j+1]&&r<=boxes[j+2]&&b<=boxes[j+3])return;
-   l=Math.min(l,boxes[j]);t=Math.min(t,boxes[j+1]);r=Math.max(r,boxes[j+2]);b=Math.max(b,boxes[j+3]);
-   if(j+4<used)boxes.copyWithin(j,j+4,used);
-   used-=4;j=0;
+  // A seventh animated sprite needn't invalidate the entire display. Fit
+  // it into the region that adds the fewest pixels. Recheck intersections
+  // after every merge so no pair of scissors can draw the same pixel.
+  while(used){
+   let join=-1,cheapest=Infinity;
+   for(let j=0;j<used;j+=4){
+    const x=boxes[j],y=boxes[j+1],u=boxes[j+2],v=boxes[j+3];
+    if(l>=x&&t>=y&&r<=u&&b<=v)return;
+    if(l<=u+8&&t<=v+8&&r>=x-8&&b>=y-8){join=j;break}
+    if(used===boxes.length){
+     const extra=(Math.max(r,u)-Math.min(l,x))*(Math.max(b,v)-Math.min(t,y))-(u-x)*(v-y);
+     if(extra<cheapest){cheapest=extra;join=j}
+    }
+   }
+   if(join<0)break;
+   l=Math.min(l,boxes[join]);t=Math.min(t,boxes[join+1]);r=Math.max(r,boxes[join+2]);b=Math.max(b,boxes[join+3]);
+   used-=4;
+   if(join<used)boxes.copyWithin(join,used,used+4);
   }
-  if(used===boxes.length||(r-l)*(b-t)>950000*s*s){full=true;return}
+  if((r-l)*(b-t)>950000*s*s){full=true;return}
   boxes[used++]=l;boxes[used++]=t;boxes[used++]=r;boxes[used++]=b;
  };
  const match=(i,j)=>{
@@ -1132,14 +1155,33 @@ function stageCache(start,renderer){
    }
   }
  }else if(!full){
-  // Added and removed quads invalidate the unmatched middle of the list.
-  // Matching prefixes/suffixes still check changed texture dependencies.
+  // Animated quads can change on both sides of an insertion. Walk a
+  // common subsequence so an unchanged map or portrait in the middle
+  // survives added labels. Every unmatched record still damages its own
+  // bounds, and every retained pair checks its texture dependencies.
   changed=true;
   let n=0,a=end-first,b=last.length;
   while(!full&&n<a&&n<b&&match(first+n,n))n+=34;
   while(!full&&n<a&&n<b&&match(first+a-34,b-34)){a-=34;b-=34}
-  for(let k=n;!full&&k<a;k+=34)extent(stream,first+k);
-  for(let k=n;!full&&k<b;k+=34)extent(last,k);
+  let i=n,j=n;
+  while(!full&&i<a&&j<b){
+   if(match(first+i,j)){i+=34;j+=34;continue}
+   // Try the net shift first, then small local insertions and removals.
+   // Bound the search even when the entire screen has changed.
+   let shift=(a-i)-(b-j);
+   if(!shift||!sameQuad(last,first+i+Math.max(shift,0),j-Math.min(shift,0))){
+    shift=0;
+    for(let k=34;k<=34*8;k+=34){
+     if(i+k<a&&sameQuad(last,first+i+k,j)){shift=k;break}
+     if(j+k<b&&sameQuad(last,first+i,j+k)){shift=-k;break}
+    }
+   }
+   if(!shift){extent(stream,first+i);extent(last,j);i+=34;j+=34;continue}
+   if(shift>0)for(const until=i+shift;!full&&i<until;i+=34)extent(stream,first+i);
+   else for(const until=j-shift;!full&&j<until;j+=34)extent(last,j);
+  }
+  for(;!full&&i<a;i+=34)extent(stream,first+i);
+  for(;!full&&j<b;j+=34)extent(last,j);
  }
  if(changed||full)renderer.last=snapshot(first,end,last);
  renderer.lastBox=renderer.boardBox;dirty.clear();

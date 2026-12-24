@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7.8
+
+- sped up pathfinding for enemy turns and the movement preview.
+- redrew smaller regions during gameplay and skipped light uploads when the shadows stayed the same.
+- added Deep idle for still inventory and pause screens.
+- added experimental native DX12 and Vulkan on windows. pick one in the renderer settings and restart.
+- includes the torch lighting and native DX11 mipmapping changes from the release candidates.
+
 ## 0.1.7.8-rc.3
 
 fixed wall torches leaving the bricks next to them dark in ray and path mode.

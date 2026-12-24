@@ -407,13 +407,49 @@ test('damage storage survives overflow, containment and a bridge across regions'
  const separated=Array.from({length:7},(_,j)=>sprite(j+1,10+40*j,20));
  function run(list){lab.reset([...screen,...list.flat()]);return lab.stage(r)}
  run([]);const scratch=r.damage;
- assert.equal(run(separated)[6],1);
+ const packets=run(separated);
+ assert.equal(packets[6],2);
+ assert.equal(packets.length,6*11+7*34);
+ const ids=[];
+ for(let i=0;i<packets.length;){
+  if(packets[i]===3){i+=11;continue}
+  assert.equal(packets[i],4);ids.push(packets[i+1]);i+=34;
+ }
+ assert.deepEqual(ids.sort(),[1,2,3,4,5,6,7]);
  assert.equal(run(separated)[6],0);
  run([]);
  const merged=run([...separated.slice(0,3),sprite(10,12,20,2,2),sprite(11,15,20,82,8)]);
  assert.deepEqual(Array.from(merged.slice(6,11)),[2,8,18,102,34]);
  assert.equal(merged.length,11+34*5);
  assert.equal(r.damage,scratch);
+});
+test('inserting labels between animations reuses an unchanged background and honours dirty textures',()=>{
+ const {lab}=runtime(),r={board:{id:9}};
+ const bg=sprite(7,0,0,2000,1000);
+ const draw=(n,extra)=>{
+  lab.reset([...screen,...sprite(1,n,10),...(extra?sprite(2,300,110):[]),...bg,...sprite(3,n,300)]);
+  return lab.stage(r);
+ };
+ assert.equal(draw(1,false)[6],1);
+ assert.equal(draw(2,true)[6],2);
+ assert.equal(draw(3,false)[6],2);
+ lab.dirty.add(7);
+ assert.equal(draw(4,true)[6],1);
+ assert.equal(draw(4,true)[6],0);
+});
+test('light bounds limit damage until the backing canvas is modified',()=>{
+ const {lab,BaseTexture,Sprite,Texture}=runtime(),r={board:{id:90}};
+ const b=new BaseTexture({width:280,height:144}),s=new Sprite(new Texture(b));
+ s.scale.set(7.5);s.position.set(15,10);
+ b.rkLightBounds=[3,5,50,65];
+ const a=lab.frame(r,s).words;
+ assert.deepEqual(Array.from(a.slice(29,33)),[37.5,47.5,390,497.5]);
+ s.position.x+=5;
+ const partial=lab.frame(r,s).words;
+ assert.deepEqual(Array.from(partial.slice(6,11)),[2,35,45,397,500]);
+ b.update();
+ assert.equal(lab.frame(r,s).words[6],1);
+ assert.equal(b.rkLightBounds,null);
 });
 test('portrait damage covers the old and new crop, including mirrored quads',()=>{
  const {lab}=runtime(),r={board:{id:9}};

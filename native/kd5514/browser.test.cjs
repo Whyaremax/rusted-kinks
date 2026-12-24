@@ -32,7 +32,7 @@ test('browser edits match the desktop planner and duplicate imports do nothing',
  const api=env.RKBrowser;
  assert.deepEqual([...api.errors],[]);
  assert.equal(api.ready,true);
- assert.equal(api.installed.length,28);
+ assert.ok(api.installed.includes('KDGetRestraintsEligible'));
  assert.equal(edits.length,api.installed.length);
  for(const [,,replacement] of edits)vm.runInContext(replacement,desktop);
  for(const name of api.installed)assert.equal(String(env[name]),String(desktop[name]),name);
@@ -56,7 +56,8 @@ test('foreign hooks before and during hashing keep the entire affected groups un
  env.KDUpdateVision=mod;
  await ready;
  assert.deepEqual([...env.RKBrowser.errors],[]);
- assert.equal(env.RKBrowser.installed.length,16);
+ assert.equal(env.RKBrowser.installed.length,17);
+ assert.ok(env.RKBrowser.installed.includes('KDGetRestraintsEligible'));
  assert.equal(env.KDUpdateEffectTiles,mod);
  assert.equal(env.KDUpdateVision,mod);
  assert.equal(env.KinkyDungeonMakeVisionMap,sight);

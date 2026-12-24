@@ -60,7 +60,7 @@ if not linux:
     for name in ('kd12.node', 'kdvk.node'):
         files['rusted-kinks/' + name] = base / 'dist' / 'windows' / name
 platform = 'Linux' if linux else 'Windows'
-out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-rc.3-KD-5.5.14-{platform}-x64.zip'
+out = base / 'dist' / f'Rusted-Kinks-v0.1.7.8-KD-5.5.14-{platform}-x64.zip'
 if args.edge:
     out = root / 'edge' / f'Rusted-Kinks-edge-KD-5.5.14-{platform}-x64.zip'
 out.parent.mkdir(exist_ok=True)

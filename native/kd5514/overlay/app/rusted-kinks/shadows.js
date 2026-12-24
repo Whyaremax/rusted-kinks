@@ -211,10 +211,9 @@
   }
   return list;
  }
- function accumulate(e,color,view){
+ function accumulate(e,color,view,actors){
   const {energy,w}=surface,{size,originX,originY,lightX,lightY}=e;
   const red=(color>>16&255)/255,green=(color>>8&255)/255,blue=(color&255)/255;
-  const actors=silhouettes(e,view);
   for(let y=Math.max(view.y,originY);y<Math.min(view.bottom,originY+size);y++)
    for(let x=Math.max(view.x,originX);x<Math.min(view.right,originX+size);x++){
     const i=x-originX+(y-originY)*size;
@@ -252,12 +251,18 @@
    }
  }
  function composite(entries,view){
-  const {energy,image,commit}=surface;
+  const {energy,image,commit,w,sprite}=surface;
   energy.fill(0);
-  for(const {e,color} of entries)accumulate(e,color,view);
+  for(const {e,color,actors} of entries)accumulate(e,color,view,actors);
   const rgba=image.data;
-  for(let k=0,p=0;k<energy.length;k+=5,p+=4){
+  // The canvas can span the whole viewport even for a single torch. Clear
+  // stale pixels in bulk and only shade the visible part of its light field.
+  rgba.fill(0);
+  const width=(view.right-view.x)*N,height=(view.bottom-view.y)*N;
+  let left=width,top=height,right=0,bottom=0;
+  for(let y=0;y<height;y++)for(let x=0,k=y*w*5,p=y*w*4;x<width;x++,k+=5,p+=4){
    const lit=energy[k],shade=energy[k+1];
+   if(!lit&&!shade)continue;
    // Let overlapping unblocked lights fill a shadow. The cap retains the
    // underlying tile detail and prevents stacks of lights whitening a room.
    const dark=.69*shade/(.42+shade+lit*2);
@@ -267,9 +272,14 @@
    if(rgba[p+3]){
     const scale=peak?255*glow/peak/alpha:0;
     rgba[p]=r*scale;rgba[p+1]=g*scale;rgba[p+2]=b*scale;
-   }else rgba[p]=rgba[p+1]=rgba[p+2]=0;
+    left=Math.min(left,x);top=Math.min(top,y);right=Math.max(right,x+1);bottom=y+1;
+   }
   }
   commit();stats.uploads++;
+  // Keep the original UVs. A one-texel rim covers linear filtering, even
+  // when the camera is scrolling between two tiles.
+  const base=sprite.texture.baseTexture;
+  if(globalThis.KDNative&&base)base.rkLightBounds=[left-1,top-1,right+1,bottom+1];
  }
  function render(cx,cy){
   expire(KinkyDungeonCurrentTick);
@@ -313,7 +323,14 @@
   sprite.position.set((view.x-cx)*cell,(view.y-cy)*cell);sprite.scale.set(cell/N);
   sprite.visible=true;
   // A change to visibility only changes the composite, never the light.
-  let signature=[mode,view.x,view.y,view.right,view.bottom,actors,...entries.map(({e,color})=>e.id+':'+color)].join('|')+'|';
+  let signature=[mode,view.x,view.y,view.right,view.bottom].join('|');
+  for(const entry of entries){
+   signature+='|'+entry.e.id+':'+entry.color;
+   // Moving behind a wall or outside this light cannot change its shadow.
+   entry.actors=silhouettes(entry.e,view);
+   for(const a of entry.actors)signature+=';'+a.x+','+a.y;
+  }
+  signature+='|';
   for(let j=view.y;j<view.bottom;j++)for(let i=view.x;i<view.right;i++)signature+=visible(i,j)?'1':'0';
   if(signature===previous)return;
   composite(entries,view);previous=signature;
